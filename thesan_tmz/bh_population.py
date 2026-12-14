@@ -297,3 +297,283 @@ def plot_tracks(details, mergers, units, outpath, params=None, max_bhs=20, nbins
     fig.suptitle("%s  %s" % (title or "", ttl), y=0.995)
     fig.tight_layout()
     return savefig(fig, outpath)
+
+
+def _envelope(x, y, nmax=6000):
+    """At most ~``nmax`` points of a long log series that keep its spikes: the
+    minimum and the maximum of each chunk, in order.  Short series unchanged."""
+    n = len(x)
+    if n <= nmax:
+        return x, y
+    k = int(np.ceil(n / (nmax / 2.0)))
+    m = (n // k) * k
+    yc = y[:m].reshape(-1, k)
+    base = np.arange(0, m, k)
+    idx = np.unique(np.concatenate([base + np.argmin(yc, axis=1), base + np.argmax(yc, axis=1), np.arange(m, n)]))
+    return x[idx], y[idx]
+
+
+def plot_merger_history(details, mergers, units, outpath, final_id=None, params=None, summary=None, title=None,
+                        output_dir=None):
+    """Fig 27: the merger history of one black hole -- the target galaxy's when
+    the caller passes it, else the most massive in ``blackhole_details``.
+
+    :func:`bh_logs.progenitor_tree` walks ``blackhole_mergers`` back from it:
+    every BH that merged into it, and into those, and so on.  Every
+    ``blackhole_details`` row is drawn (long series thinned to their min/max
+    envelope, so bursts survive); the BH itself in blue, its progenitors in grey.
+    (a) mass, with each BH's first logged row (open circle, its seed) and each
+    merger (star, on the survivor's track at the merger time; dotted from the swallowed BH's
+    last row).  (b) L_bol = eps_r Mdot c^2 with the run's radiative efficiency.
+    (c) Eddington ratio.  Rates are those the BH actually got (capped as the
+    build caps, :func:`diagnostics._enforced_mdot`), the pre-cap demand faint
+    behind.
+
+    Builds with PROMOTE_UNRESOLVED_SEEDS_TO_BLACK_HOLES (the Aklant port): the
+    log line is written before the early-growth boost, so for rows in a BH's
+    early-growth phase (:func:`early_growth_phase`, fields from the snapshots
+    in ``output_dir``) the rate is multiplied by
+    EmbeddedBlackHoleAccretionFactorBoost (blackhole_mdot.cc:117), capped at
+    EmbeddedBlackHoleEddingtonFactorBoost x BlackHoleEddingtonFactor x Eddington
+    (l. 216-217), then so that one step does not take the BH past its cap mass
+    (brahma_promotion.cc:55-66), with the step taken as the time to the BH's next
+    log row.  The phase is shaded.  BRAHMA_DRAINGAS_CAP is not rebuilt.  With
+    BH_VARIABLE_RADIATIVE_EFFICIENCY, L_bol uses each row's efficiency
+    (:func:`variable_radiative_efficiency`) of the final rate."""
+    from matplotlib.lines import Line2D
+
+    from .diagnostics import _enforced_mdot
+    from .units import CLIGHT, SEC_PER_YEAR, SOLAR_MASS
+
+    if details["time"].size == 0:
+        print("  [bh_population] blackhole_details empty -- skipping the merger history")
+        return None
+    present = set(bh_logs.unique_bh_ids(details).tolist())
+    picked = "the target galaxy's BH"
+    if final_id is None or int(final_id) not in present:
+        picked = ("most massive in blackhole_details" if final_id is None
+                  else "BH %s has no blackhole_details rows; the most massive instead" % final_id)
+        final_id = bh_logs.most_massive_bh_id(details)
+    final_id = int(final_id)
+    events, ids = bh_logs.progenitor_tree(mergers, final_id)
+    eps = units.eddington_efficiency
+    xof = units.redshift if units.comoving else units.age_gyr
+    blue, grey = PALETTE["blue"], PALETTE["grey"]
+
+    cfg = (summary or {}).get("config") or {}
+    eg = early_growth_settings(params, summary)
+    eg_fields = early_growth_fields(output_dir, ids & present, units) if (eg and output_dir) else {}
+    no_edd = io.has_option(cfg, "BH_NO_EDDINGTON_LIMIT")
+    var_eps = io.has_option(cfg, "BH_VARIABLE_RADIATIVE_EFFICIENCY")
+    eps0 = float(params.get("BlackHoleRadiativeEfficiency", np.nan)) if params else np.nan
+    edd_factor_all = float(params.get("BlackHoleEddingtonFactor", 1.0)) if params else 1.0
+    n_phase_rows, n_nofields = 0, 0
+
+    fig, ax = plt.subplots(3, 1, figsize=(7.5, 10.0), sharex=True)
+    last, track, n_missing, capped = {}, {}, 0, False
+    for i in sorted(ids - {final_id}) + [final_id]:
+        if i not in present:
+            n_missing += 1
+            continue
+        main = i == final_id
+        col, lw, zo, al = (blue, 1.0, 3, 1.0) if main else (grey, 0.6, 2, 0.7)
+        s = bh_logs.select_bh(details, i)
+        x = xof(s["time"])
+        m = s["bh_mass"] * units.mass_to_msun
+        raw = s["mdot"] * units.mdot_to_msun_per_yr
+        phase = np.zeros(raw.size, dtype=bool)
+        if eg:
+            if i in eg_fields:
+                phase = early_growth_phase(s["time"], s["bh_mass"], eg_fields[i], eg, units)
+            else:
+                n_nofields += 1
+        if phase.any():
+            raw = np.where(phase, raw * eg["acc_boost"], raw)          # blackhole_mdot.cc:117
+        used, capped, _ = _enforced_mdot(raw, m, units, params, summary)
+        if phase.any():
+            n_phase_rows += int(phase.sum())
+            if not no_edd and units.eddington_efficiency is not None:   # boosted cap, l. 216-217
+                cap_e = eg["edd_boost"] * edd_factor_all * units.eddington_rate_msun_per_yr(np.maximum(m, 1e-30))
+                used = np.where(phase, np.minimum(raw, cap_e), used)
+            if eg["cap_min_msun"] > 0.0 and np.isfinite(eg["eps0"]) and eg["eps0"] < 1.0:
+                # one step may not take the BH past its cap mass (brahma_promotion.cc:55-66)
+                age_yr = units.age_gyr(s["time"]) * 1e9
+                dt = np.append(np.diff(age_yr), np.nan)
+                room = (eg_fields[i]["BH_EarlyGrowthCapMass"] * units.mass_to_msun - m) / (1.0 - eg["eps0"])
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    lim = np.where(dt > 0, np.maximum(room, 0.0) / dt, np.inf)
+                used = np.where(phase, np.minimum(used, lim), used)
+            for x0, x1 in _runs(x, phase):
+                for a_ in ax:
+                    a_.axvspan(x0, x1, color=PALETTE["orange"], alpha=0.15, lw=0, zorder=0)
+        ax[0].plot(*_envelope(x, m), color=col, lw=lw, zorder=zo, alpha=al, rasterized=True)
+        ax[0].plot(x[0], m[0], "o", mfc="none", mec=col, ms=4, zorder=zo)
+        last[i] = (x[-1], m[-1])
+        track[i] = (s["time"], m)
+        for rate, fade, w_ in [(used, 1.0, lw)] + ([(raw, 0.25, 0.5 * lw)] if capped else []):
+            if eps is not None:
+                e_row = eps
+                if var_eps and np.isfinite(eps0):                   # blackhole_mdot.cc:308-310
+                    e_row = variable_radiative_efficiency(rate, units.eddington_rate_msun_per_yr(
+                        np.maximum(m, 1e-30)), eps0)
+                L = e_row * rate * (SOLAR_MASS / SEC_PER_YEAR) * CLIGHT ** 2
+                ok = L > 0
+                ax[1].plot(*_envelope(x[ok], L[ok]), color=col, lw=w_, alpha=al * fade, zorder=zo, rasterized=True)
+            lam = units.eddington_ratio(rate, m)
+            ok = np.isfinite(lam) & (lam > 0)
+            ax[2].plot(*_envelope(x[ok], lam[ok]), color=col, lw=w_, alpha=al * fade, zorder=zo, rasterized=True)
+    surv_bh_mass = bh_logs.merger_survivor_mass_is_bh_mass(cfg)
+    n_unplaced = 0
+    for tm, sv, sw, msv, _ in events:
+        xm = xof(tm)
+        if sv in track and track[sv][0].size:          # on the survivor's own track
+            ym = float(np.exp(np.interp(tm, track[sv][0], np.log(track[sv][1]))))
+        elif surv_bh_mass:                             # the logged survivor BH_Mass
+            ym = msv * units.mass_to_msun
+        else:                                          # logged value is P.Mass, not the BH mass
+            n_unplaced += 1
+            continue
+        col = blue if sv == final_id else grey
+        if sw in last:
+            ax[0].plot([last[sw][0], xm], [last[sw][1], ym], ls=":", color=col, lw=0.7, zorder=2)
+        ax[0].plot(xm, ym, "*", color=col, ms=7, mec="k", mew=0.3, zorder=4)
+
+    ax[2].axhline(1.0, color="k", ls="--", lw=0.8)
+    edd_factor = float(params.get("BlackHoleEddingtonFactor", 1.0)) if (capped and params) else None
+    if edd_factor is not None and edd_factor != 1.0:
+        ax[2].axhline(edd_factor, color=PALETTE["vermillion"], ls="--", lw=0.8)
+    rate_note = "solid: actual (capped); faint: pre-cap demand" if capped else "no Eddington cap applied: raw rates"
+    if units.eddington_efficiency is None:
+        rate_note = "Eddington efficiency unknown: raw rates, no cap, no $\\lambda_{\\rm Edd}$"
+    eps_note = ("%g" % eps) if eps is not None else "unknown (no BlackHoleRadiativeEfficiency): not drawn"
+    if var_eps and eps is not None:
+        eps_note = "variable per row ($\\epsilon_0$ = %g)" % eps0
+    if n_phase_rows:
+        edd_part = ("cap x%g Eddington and cap mass" % (eg["edd_boost"] * edd_factor_all)
+                    if (units.eddington_efficiency is not None and not no_edd) else "cap mass")
+        rate_note += "\nshaded: early growth, x%g rate, %s" % (eg["acc_boost"], edd_part)
+    for a, lab, yl in ((ax[0], "(a) mass: BH %d (blue) and its progenitors (grey)" % final_id,
+                        r"$M_{\rm BH}$ [M$_\odot$]"),
+                       (ax[1], "(b) bolometric luminosity, $\\epsilon_r$ = %s\n%s" % (eps_note, rate_note),
+                        r"$L_{\rm bol}=\epsilon_r \dot M c^2$ [erg s$^{-1}$]"),
+                       (ax[2], "(c) Eddington ratio\n" + rate_note, r"$\dot M/\dot M_{\rm Edd}$")):
+        a.set_yscale("log")
+        a.set_ylabel(yl)
+        label_panel(a, lab)
+    ax[0].legend(handles=[Line2D([], [], color=blue, lw=1.0, label="BH %d" % final_id),
+                          Line2D([], [], color=grey, lw=0.6, label="progenitors"),
+                          Line2D([], [], ls="none", marker="o", mfc="none", mec="k", label="first logged row (seed)"),
+                          Line2D([], [], ls="none", marker="*", color="k", label="merger"),
+                          Line2D([], [], ls=":", color="k", label="swallowed BH to merger")],
+                 fontsize=7, loc="best")
+    if units.comoving:
+        ax[2].set_xlabel("redshift")
+        ax[2].invert_xaxis()
+    else:
+        ax[2].set_xlabel("time [Gyr]")
+    ttl = "BH %d (%s): %d progenitor(s), %d merger(s)%s%s" % (
+        final_id, picked, len(ids) - 1, len(events),
+        ("; %d progenitor(s) without blackhole_details rows" % n_missing) if n_missing else "",
+        ("\nearly growth: %d BH(s) not in any snapshot, shown unboosted" % n_nofields) if n_nofields else "")
+    if n_unplaced:
+        ttl += ("\n%d merger(s) not marked: survivor without blackhole_details rows; log gives its P.Mass, not BH_Mass"
+                % n_unplaced)
+    fig.suptitle("%s  %s" % (title or "", ttl), y=0.995, fontsize=9 if "\n" not in ttl else 8)
+    fig.tight_layout()
+    return savefig(fig, outpath)
+
+
+# ---------------------------------------------------------------------------
+# Early growth of promoted seeds (PROMOTE_UNRESOLVED_SEEDS_TO_BLACK_HOLES, the
+# Aklant port): blackhole_details logs the rate before the boost, so fig 27
+# rebuilds the phase and the boost the code applied after the log line.
+# ---------------------------------------------------------------------------
+
+#: snapshot fields that fix each BH's early-growth phase (module_brahma_bh.cc:196-216)
+EARLY_GROWTH_FIELDS = ("BH_SeedFormationTime", "BH_SeedInitialStellarRemnantMass", "BH_EarlyGrowthRandomNumber",
+                       "BH_EarlyGrowthCapMass")
+
+
+def early_growth_settings(params, summary):
+    """The run's early-growth parameters, or None when the build has no early
+    growth (no PROMOTE_UNRESOLVED_SEEDS_TO_BLACK_HOLES, or EmbBHEarlyGrowthProb or
+    EmbBHEarlyGrowthTimeMyr <= 0, which switch it off: brahma_promotion.cc:103).
+    Defaults are those of module_brahma_bh.cc:53-60."""
+    cfg = (summary or {}).get("config") or {}
+    if not io.has_option(cfg, "PROMOTE_UNRESOLVED_SEEDS_TO_BLACK_HOLES") or not params:
+        return None
+    num = lambda k, d: float(params.get(k, d))
+    s = dict(prob=num("EmbBHEarlyGrowthProb", 0.0), time_myr=num("EmbBHEarlyGrowthTimeMyr", 0.0),
+             min_seed_msun=num("EmbBHEarlyGrowthMinSeedMassMsun", 0.0),
+             cap_min_msun=num("EmbBHEarlyGrowthCapMinMassMsun", 0.0),
+             acc_boost=num("EmbeddedBlackHoleAccretionFactorBoost", 1.0),
+             edd_boost=num("EmbeddedBlackHoleEddingtonFactorBoost", 1.0),
+             eps0=num("BlackHoleRadiativeEfficiency", np.nan))
+    if s["prob"] <= 0.0 or s["time_myr"] <= 0.0:
+        return None
+    return s
+
+
+def early_growth_fields(output_dir, ids, units=None):
+    """{BH ID: dict of EARLY_GROWTH_FIELDS} from the last snapshot that still
+    holds each BH (the fields are set at seeding and do not change).  BHs in no
+    snapshot (swallowed before the first) are missing from the result."""
+    want, found = {int(i) for i in ids}, {}
+    for n in reversed(io.available_snapshots(output_dir)):
+        if not want - set(found):
+            break
+        try:
+            b = io.Snapshot(output_dir, n, units=units).part(io.PT_BH, ["ParticleIDs"] + list(EARLY_GROWTH_FIELDS),
+                                                             cache=False)
+        except Exception:
+            continue
+        if not b.get("count") or "ParticleIDs" not in b or any(f not in b for f in EARLY_GROWTH_FIELDS):
+            continue
+        pid = np.asarray(b["ParticleIDs"]).astype(np.int64)
+        for k in np.flatnonzero(np.isin(pid, list(want - set(found)))):
+            found[int(pid[k])] = {f: float(np.asarray(b[f])[k]) for f in EARLY_GROWTH_FIELDS}
+    return found
+
+
+def early_growth_phase(time, bh_mass_code, fields, settings, units):
+    """Per logged row: is the BH in its early-growth phase?  The test of
+    blackhole_in_embedded_seed_early_growth_phase (brahma_promotion.cc:101-138):
+    seeded (formation time > 0), initial remnant >= EmbBHEarlyGrowthMinSeedMassMsun,
+    eligible (random number < EmbBHEarlyGrowthProb), below its cap mass when the
+    cap is on, and younger than EmbBHEarlyGrowthTimeMyr since seeding."""
+    n = np.size(time)
+    off = np.zeros(n, dtype=bool)
+    if fields is None or settings is None:
+        return off
+    if fields["BH_SeedFormationTime"] <= 0.0:
+        return off
+    if fields["BH_SeedInitialStellarRemnantMass"] * units.mass_to_msun < settings["min_seed_msun"]:
+        return off
+    if not fields["BH_EarlyGrowthRandomNumber"] < settings["prob"]:
+        return off
+    ok = np.ones(n, dtype=bool)
+    if settings["cap_min_msun"] > 0.0:
+        ok &= np.asarray(bh_mass_code, dtype=np.float64) < fields["BH_EarlyGrowthCapMass"]
+    age_myr = 1.0e3 * (units.age_gyr(time) - units.age_gyr(fields["BH_SeedFormationTime"]))
+    return ok & (age_myr < settings["time_myr"])
+
+
+def variable_radiative_efficiency(mdot, mdot_edd, eps0):
+    """blackhole_variable_radiative_efficiency (blackhole_mdot.cc:834-856), with
+    mdot_edd the 1/16 reference rate: ADAF below 0.01 Eddington, eps0 up to 1,
+    photon-trapped slim disc above."""
+    mdot = np.asarray(mdot, dtype=np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        x = np.where(mdot_edd > 0, mdot / mdot_edd, 0.0)
+        eps = np.where(x < 0.01, eps0 * 200.0 * x / (1.0 + 100.0 * x),
+                       np.where(x <= 1.0, eps0, eps0 * (1.0 + np.log(np.maximum(x, 1.0))) / np.maximum(x, 1.0)))
+    return np.where((mdot > 0) & (mdot_edd > 0), eps, eps0)
+
+
+def _runs(x, mask):
+    """(x_start, x_end) of each contiguous run of True in ``mask``."""
+    m = np.asarray(mask, dtype=bool)
+    if not m.any():
+        return []
+    d = np.diff(np.concatenate([[0], m.astype(int), [0]]))
+    return [(x[a], x[b - 1]) for a, b in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1))]

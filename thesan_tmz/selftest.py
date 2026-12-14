@@ -113,6 +113,9 @@ def _run(workdir=None, keep=False, make_figures=True):
     c.check("RV15 AGN M*=1e11 -> 2.8e7", abs(np.log10(obs.reines_volonteri15_agn(1e11)) - 7.45) < 1e-6)
     c.check("Moster13 Mh=1e12 z=0 in [2e10, 4e10]", 2e10 < obs.moster13_smhm(1e12, 0.0) < 4e10)
     c.check("Behroozi13 Mh=1e12 z=0 in [2e10, 4e10]", 2e10 < obs.behroozi13_smhm(1e12, 0.0) < 4e10)
+    c.check("Behroozi19 Mpeak=1e12 z=0 in [1.5e10, 3e10]", 1.5e10 < obs.behroozi19_smhm(1e12, 0.0) < 3e10)
+    c.check("Moster18 z=0.1 row: M*/(fb M1) = eps_N at M = M1", abs(obs.moster18_smhm(10 ** 11.80, 0.1) / (0.156 * 10 ** 11.80) - 0.14) < 1e-12)
+    c.check("Pacucci23 M*=1e9 -> M_BH = 10^7.11", abs(np.log10(obs.pacucci23_mbh_mstar(1e9)) - 7.11) < 1e-9)
     c.check("Behroozi13 finite at z=8", np.isfinite(obs.behroozi13_smhm(np.logspace(9, 13, 30), 8.0)).all())
     c.check("MD14 peaks near z=2", obs.madau_dickinson14_csfh(2.0) > obs.madau_dickinson14_csfh(0.0))
     c.check("BTFR V=200 -> 7.5e10", abs(obs.mcgaugh12_btfr(200.0) / 7.52e10 - 1) < 1e-3)
@@ -1071,9 +1074,11 @@ def _check_smhm_extrapolation(c, hist, snap, tmp):
             scaling.plot_smhm(hist, hist["_units"], os.path.join(tmp, "smhm_z%g.png" % z), pop=pop)
     finally:
         scaling.savefig = orig
-    want = {3.0: {"Moster+13": "-", "Behroozi+13": "-"}, 6.0: {"Moster+13": "--", "Behroozi+13": "-"},
-            10.0: {"Moster+13": "--", "Behroozi+13": "--"}}
-    c.check("fig 05 SMHM: Moster+13 dashed beyond z = 4, Behroozi+13 beyond z = 8, solid inside",
+    new19 = {"Behroozi+19": "-", "Behroozi+19, extrapolated": "--", "Moster+18": ":"}
+    want = {3.0: {"Moster+13": "-", "Behroozi+13": "-", **new19}, 6.0: {"Moster+13": "--", "Behroozi+13": "-", **new19},
+            10.0: {"Moster+13": "--", "Behroozi+13": "--", **new19}}
+    c.check("fig 05 SMHM: Moster+13 dashed beyond z = 4, Behroozi+13 beyond z = 8, solid inside; "
+            "Behroozi+19 solid in its fit range (z <= 10) with a dashed extrapolation, Moster+18 dotted",
             seen == want, str(seen))
     # running median of the population (fig 05 b)
     x = np.repeat([10.1, 10.3, 10.9, 11.2], [7, 3, 6, 4]) + 0.0

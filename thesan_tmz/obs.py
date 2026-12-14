@@ -25,7 +25,12 @@ Tremonti et al. (2004), ApJ 613, 898                -- mass-metallicity (strong 
 Andrews & Martini (2013), ApJ 765, 140              -- mass-metallicity (direct T_e)
 McGaugh (2012), AJ 143, 40                          -- baryonic Tully-Fisher
 Bryan & Norman (1998), ApJ 495, 80                  -- virial overdensity
-Maiolino et al. (2024), Nature 627, 59              -- JWST over-massive BHs (indicative)
+Maiolino et al. (2024), Nature 627, 59              -- GN-z11 BH mass
+Pacucci et al. (2023), ApJL 957, L3                -- JWST AGN M_BH-M_star, z = 4-7
+Bogdan et al. (2024), Nat. Astron. 8, 126          -- UHZ1
+Larson et al. (2023), ApJL 953, L29                -- CEERS-1019
+Behroozi et al. (2019), MNRAS 488, 3143            -- UniverseMachine SMHM
+Moster, Naab & White (2018), MNRAS 477, 1822       -- EMERGE SMHM
 Baggen et al. (2023), ApJL 955, L12                 -- compact massive candidates z ~ 7-9 (sizes)
 Baggen et al. (2024), ApJL 977, L13                 -- Balmer-break compact galaxies z = 6.7-8.4
 Tacchella et al. (2023), arXiv:2302.07234           -- GN-z11 size and mass
@@ -127,6 +132,79 @@ def behroozi13_smhm(Mhalo, z=0.0, params=None):
     return 10.0 ** logMstar
 
 
+#: Behroozi et al. (2019, UniverseMachine, arXiv:1806.07893), Table J1, row
+#: "Obs., All, Cen., Excl." (observed stellar masses, all centrals, ICL
+#: excluded).  Checked against the arXiv v2 PDF on 2026-12-14.
+BEHROOZI19 = dict(
+    e0=-1.435, ea=1.813, elna=1.353, ez=-0.214,
+    M0=12.081, Ma=4.696, Mlna=4.485, Mz=-0.740,
+    a0=1.957, aa=-2.650, alna=-1.953, az=0.204,
+    b0=0.474, ba=-0.903, bz=-0.492,
+    d0=0.386,
+    g0=-1.065, ga=-3.243, gz=-1.107,
+)
+#: B19 fit the mock medians over 10^10.5 < Mpeak < 10^15 Msun and z = 0-10.
+BEHROOZI19_MPEAK_RANGE = (10.0 ** 10.5, 1.0e15)
+BEHROOZI19_Z_RANGE = (0.0, 10.0)
+
+
+def behroozi19_smhm(Mpeak, z=0.0, params=None):
+    """Median stellar mass of centrals vs peak halo mass, Behroozi+2019 Eqs. J1-J8:
+
+        log10(M*/M1) = eps - log10(10^(-alpha x) + 10^(-beta x)) + gamma exp(-x^2 / (2 delta^2)),
+        x = log10(Mpeak/M1),
+
+    with log10 M1, eps, alpha = p0 + pa (a-1) - plna ln a + pz z, beta without the
+    ln a term, delta constant and log10(gamma) = g0 + ga (a-1) + gz z.  Mpeak is the
+    peak Bryan & Norman (1998) virial mass, Chabrier IMF, Msun in and out.  Outside
+    :data:`BEHROOZI19_MPEAK_RANGE` / :data:`BEHROOZI19_Z_RANGE` it is extrapolated."""
+    p = dict(BEHROOZI19, **(params or {}))
+    zz = np.asarray(z, dtype=np.float64)
+    a = 1.0 / (1.0 + zz)
+    lna = np.log(a)
+    logM1 = p["M0"] + p["Ma"] * (a - 1.0) - p["Mlna"] * lna + p["Mz"] * zz
+    eps = p["e0"] + p["ea"] * (a - 1.0) - p["elna"] * lna + p["ez"] * zz
+    alpha = p["a0"] + p["aa"] * (a - 1.0) - p["alna"] * lna + p["az"] * zz
+    beta = p["b0"] + p["ba"] * (a - 1.0) + p["bz"] * zz
+    gamma = 10.0 ** (p["g0"] + p["ga"] * (a - 1.0) + p["gz"] * zz)
+    x = np.log10(np.asarray(Mpeak, dtype=np.float64)) - logM1
+    logms = logM1 + eps - np.log10(10.0 ** (-alpha * x) + 10.0 ** (-beta * x)) + gamma * np.exp(-0.5 * (x / p["d0"]) ** 2)
+    return 10.0 ** logms
+
+
+#: Moster, Naab & White (2018, EMERGE, arXiv:1705.05373), Table 8, "All Centrals":
+#: z -> (log M1, eps_N, beta, gamma).  Checked against the arXiv PDF 2026-12-14.
+MOSTER18_ALL_CENTRALS = {
+    0.1: (11.80, 0.14, 1.75, 0.57),
+    0.5: (11.85, 0.16, 1.70, 0.58),
+    1.0: (11.95, 0.18, 1.60, 0.60),
+    2.0: (12.00, 0.18, 1.55, 0.62),
+    4.0: (12.05, 0.19, 1.50, 0.64),
+    8.0: (12.10, 0.24, 1.30, 0.64),
+}
+MOSTER18_FB = 0.156   # their f_b = Omega_b / Omega_m
+
+
+def moster18_row_z(z):
+    """The tabulated Moster+18 redshift nearest to ``z`` (fits exist only at these;
+    above z = 8 the z = 8 row is an extrapolation)."""
+    zs = np.array(sorted(MOSTER18_ALL_CENTRALS))
+    return float(zs[np.argmin(np.abs(zs - float(z)))])
+
+
+def moster18_smhm(Mpeak, z=8.0, fb=MOSTER18_FB):
+    """Moster+2018 integrated baryon conversion efficiency (Table 8, Fig. 12) at the
+    tabulated redshift nearest ``z`` (:func:`moster18_row_z`):
+
+        M* / (f_b Mpeak) = 2 eps_N / [(Mpeak/M1)^-beta + (Mpeak/M1)^gamma],
+
+    Mpeak the peak Bryan & Norman virial mass, Chabrier IMF, Msun in and out."""
+    logM1, epsN, beta, gamma = MOSTER18_ALL_CENTRALS[moster18_row_z(z)]
+    M = np.asarray(Mpeak, dtype=np.float64)
+    x = M / 10.0 ** logM1
+    return fb * M * 2.0 * epsN / (x ** (-beta) + x ** gamma)
+
+
 # ---------------------------------------------------------------------------
 # Black hole scaling relations
 # ---------------------------------------------------------------------------
@@ -190,17 +268,32 @@ def reines_volonteri15_agn(Mstar):
     return 10.0 ** (7.45 + 1.05 * np.log10(M / 1.0e11))
 
 
-def jwst_overmassive_band(Mstar, lo_dex=1.0, hi_dex=2.5):
-    """Indicative band for the JWST z > 4 'over-massive' BH population.
+PACUCCI_23_SCATTER = 0.69  # dex, intrinsic
 
-    Maiolino et al. (2024) and companion papers find little red dots and
-    broad-line AGN sitting 1-2.5 dex above the local M_BH-M_star relation at
-    fixed stellar mass.  Individual masses are uncertain (single-epoch virial,
-    uncertain host decomposition), so this is deliberately a *band* anchored on
-    the local AGN relation rather than a fit.  Returns (lo, hi) in Msun.
-    """
-    base = reines_volonteri15_agn(Mstar)
-    return base * 10.0 ** lo_dex, base * 10.0 ** hi_dex
+
+def pacucci23_mbh_mstar(Mstar):
+    """Pacucci et al. (2023, ApJL 957, L3; arXiv:2308.12331), JWST CEERS + JADES
+    broad-line AGN at z = 4-7:
+
+        log M_BH = -2.43 (+-0.83) + 1.06 (+-0.09) log M*,
+
+    intrinsic scatter 0.69 dex (their Fig. 1).  Checked against the PDF 2026-12-14."""
+    M = np.asarray(Mstar, dtype=np.float64)
+    return 10.0 ** (-2.43 + 1.06 * np.log10(M))
+
+
+#: Individual high-z JWST/Chandra BHs, read from the papers 2026-12-14:
+#: (name, z, log M*, (lo, hi) of log M*, log M_BH, (lo, hi) of log M_BH, reference)
+JWST_BH_OBJECTS = (
+    # Bogdan+24 (arXiv:2305.15458): z = 10.3, M_BH ~ 4e7 adopted range 1e7-1e8;
+    # M* = 0.4 (+1.9, -0.2) x 1e8 from earlier SED fits.
+    ("UHZ1", 10.3, np.log10(4.0e7), (np.log10(2.0e7), np.log10(2.3e8)), np.log10(4.0e7), (7.0, 8.0), "Bogdan+24"),
+    # Larson+23 (ApJL 953, L29): z = 8.679, log M* = 9.5 +- 0.3, log M_BH = 6.95 +- 0.37.
+    ("CEERS-1019", 8.679, 9.5, (9.2, 9.8), 6.95, (6.58, 7.32), "Larson+23"),
+    # Maiolino+24 (arXiv:2305.12492): z = 10.6, log M_BH = 6.2 +- 0.3; they place it
+    # with the extended (disk) component of Tacchella+23, M* = 8e8 (log 8.9 +0.2 -0.3).
+    ("GN-z11", 10.6, np.log10(8.0e8), (8.6, 9.1), 6.2, (5.9, 6.5), "Maiolino+24"),
+)
 
 
 def bh_mass_fraction_local():

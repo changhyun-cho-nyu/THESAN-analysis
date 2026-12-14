@@ -166,6 +166,7 @@ def plot_smhm(hist, units, outpath, pop=None, title=None):
             lo, hi = obs.scatter_band(y, 0.2)
             shade_band(a, grid, lo, hi, col, alpha=0.12)
         a.plot(grid, grid * units.OmegaBaryon / units.Omega0, color=PALETTE["grey"], ls=":", lw=1.0, label=r"$f_{\rm b}\,M_{\rm h}$")
+        draw_smhm_2019(a, grid, zref)
         a.set_xscale("log")
         a.set_yscale("log")
         a.set_ylabel(r"$M_\star$ [M$_\odot$]")
@@ -214,8 +215,8 @@ def plot_smhm(hist, units, outpath, pop=None, title=None):
     return savefig(fig, outpath)
 
 
-def plot_mbh_mstar(hist, units, outpath, pop=None, title=None, show_jwst_band=True):
-    """M_BH -- M_star, with the local relations and the JWST high-z band."""
+def plot_mbh_mstar(hist, units, outpath, pop=None, title=None):
+    """M_BH -- M_star, with the local relations, Pacucci+23 and the JWST BHs (:func:`draw_bh_jwst`)."""
     R = float(np.max(hist["_radii_kpc"]))
     ms = history.key(hist, "mstar", R)
     mb = hist.get("bh_mass_msun")
@@ -239,18 +240,14 @@ def plot_mbh_mstar(hist, units, outpath, pop=None, title=None, show_jwst_band=Tr
 
         a.plot(grid, obs.reines_volonteri15_local(grid), color=PALETTE["green"], lw=1.0, ls="--", label="Reines & Volonteri 15 (local E)")
 
-        if show_jwst_band:
-            lo, hi = obs.jwst_overmassive_band(grid)
-            shade_band(a, grid, lo, hi, PALETTE["purple"], alpha=0.14, label=r"JWST $z>4$ AGN (indicative)")
-
-        a.plot(grid, 1e-3 * grid, color=PALETTE["grey"], ls=":", lw=0.9)
-        a.text(grid[150], 1e-3 * grid[150] * 1.4, r"$10^{-3}M_\star$", fontsize=7, color=PALETTE["grey"], rotation=32)
+        draw_bh_jwst(a, grid)
         a.set_xscale("log")
         a.set_yscale("log")
         a.set_xlabel(r"$M_\star$ [M$_\odot$]")
         a.set_ylabel(r"$M_{\rm BH}$ [M$_\odot$]")
         a.set_xlim(1e6, 1e12)
         a.set_ylim(1e3, 1e11)
+        label_ratio_lines(a)
 
     sc = _track_colour(fig, ax[0], ms, mb, hist["z"], label="central, this run")
     fig.colorbar(sc, ax=ax[0], label="redshift")
@@ -505,3 +502,276 @@ def plot_all(hist, units, outdir, pop=None, prefix="scaling", title=None):
         except Exception as exc:  # a missing field should not kill the batch
             print("  [scaling] %s failed: %s" % (name, exc))
     return made
+
+
+# ---------------------------------------------------------------------------
+# Fig 29: every FoF group at several redshifts (after Aklant's BRAHMA / DREAMS
+# panels: one column per target redshift, one point per FoF group)
+# ---------------------------------------------------------------------------
+
+#: target redshifts for fig 29; each takes the nearest snapshot within POP_DZ
+POP_TARGET_Z = (14.0, 12.0, 10.0, 8.0, 6.0, 4.0, 2.0, 1.0, 0.5, 0.0)
+POP_DZ = 0.5
+POP_NCOL = 4
+
+
+def population_snapshots(output_dir, units=None, ncol=POP_NCOL, targets=POP_TARGET_Z, dz=POP_DZ):
+    """Snapshots for fig 29: for each target redshift the nearest snapshot with a
+    group catalogue, if within ``dz``; then at most ``ncol`` of those, spread
+    evenly and always including the lowest redshift.  Returns ``[(num, z,
+    target)]``, highest redshift first."""
+    zs = {}
+    for n in io.available_snapshots(output_dir):
+        try:
+            io.group_files(output_dir, n)      # raises FileNotFoundError when there is no catalogue
+        except FileNotFoundError:
+            continue
+        try:
+            zs[n] = io.Snapshot(output_dir, n, units=units).z
+        except Exception:
+            continue
+    if not zs:
+        return []
+    nums = np.array(sorted(zs))
+    zarr = np.array([zs[n] for n in nums])
+    picked = []
+    for zt in targets:
+        k = int(np.argmin(np.abs(zarr - zt)))
+        if abs(zarr[k] - zt) <= dz and nums[k] not in [p[0] for p in picked]:
+            picked.append((int(nums[k]), float(zarr[k]), float(zt)))
+    if len(picked) > ncol:
+        idx = np.unique(np.round(np.linspace(0, len(picked) - 1, ncol)).astype(int))
+        picked = [picked[i] for i in idx]
+    return sorted(picked, key=lambda p: -p[1])
+
+
+def group_population(snap):
+    """One row per FoF group of ``snap`` (physical Msun, not Msun/h): total mass
+    ``GroupMass``, stellar mass ``GroupMassType[:,4]`` (all stars in the group,
+    as Aklant's panels), gas metallicity ``GroupGasMetallicity`` / Z_sun (the
+    build's GFM value), whether low-res particles (types 2, 3) are in it, and
+    per group the most massive BH and the largest individual ``BH_Mdot``.
+
+    BHs are given to groups by the group-ordered snapshot (``GroupOffsetType`` /
+    ``GroupLenType`` for type 5).  That is trusted only if most assigned BHs sit
+    within 2 R200c of their group (else the BH columns are NaN and ``note`` says
+    why).  The target galaxy's group is ``target_group``."""
+    from .metallicity import solar_z
+
+    cat = catalog.Catalog(snap.output_dir, snap.num, units=snap.units, a=snap.a,
+                          grp_fields=catalog.GROUP_FIELDS + ("GroupGasMetallicity",))
+    n = cat.n_grp
+    out = {"z": snap.z, "count": n, "note": []}
+    if n == 0:
+        return out
+    u, M, L = snap.units, snap.units.mass_to_msun, snap.units.length_to_kpc(snap.a)
+    mt = np.asarray(cat.g("masstype"), dtype=np.float64)
+    out["mgroup_msun"] = np.asarray(cat.g("mass"), dtype=np.float64) * M
+    out["mstar_msun"] = mt[:, io.PT_STAR] * M
+    out["contaminated"] = (mt[:, 2] + mt[:, 3]) > 0 if mt.shape[1] > 3 else np.zeros(n, dtype=bool)
+    zg = cat.g("GroupGasMetallicity")
+    out["zgas_solar"] = (np.asarray(zg, dtype=np.float64) / solar_z(snap)) if zg is not None else np.full(n, np.nan)
+    if zg is None:
+        out["note"].append("no GroupGasMetallicity")
+
+    out["mbh_max_msun"] = np.full(n, np.nan)
+    out["mdot_max_msun_per_yr"] = np.full(n, np.nan)
+    lt, ot = cat.g("lentype"), cat.g("offsettype")
+    bh = snap.part(io.PT_BH, ["Coordinates", "BH_Mass", "BH_Mdot"])
+    if bh.get("count") and lt is not None and "BH_Mass" in bh:
+        lt = np.asarray(lt, dtype=np.int64)[:, io.PT_BH]
+        ot = (np.asarray(ot, dtype=np.int64)[:, io.PT_BH] if ot is not None
+              else np.concatenate([[0], np.cumsum(lt)[:-1]]))
+        mb = np.asarray(bh["BH_Mass"], dtype=np.float64) * M
+        md = (np.asarray(bh["BH_Mdot"], dtype=np.float64) * u.mdot_to_msun_per_yr if "BH_Mdot" in bh
+              else np.full(mb.size, np.nan))
+        gpos = np.asarray(cat.g("pos"), dtype=np.float64)
+        r200 = cat.g("r200c")
+        r200 = np.asarray(r200, dtype=np.float64) * L if r200 is not None else np.full(n, np.inf)
+        near, total = 0, 0
+        for g in np.nonzero(lt > 0)[0]:
+            sl = slice(int(ot[g]), int(ot[g] + lt[g]))
+            if sl.stop > mb.size:
+                continue
+            r = io.radius_from(bh["Coordinates"][sl], gpos[g], snap.boxsize) * L
+            near += int(np.sum(r <= (2.0 * r200[g] if r200[g] > 0 else np.inf)))
+            total += r.size
+            out["mbh_max_msun"][g] = mb[sl].max()
+            out["mdot_max_msun_per_yr"][g] = np.nanmax(md[sl]) if np.isfinite(md[sl]).any() else np.nan
+        if total and near < 0.5 * total:
+            out["mbh_max_msun"][:] = np.nan
+            out["mdot_max_msun_per_yr"][:] = np.nan
+            out["note"].append("snapshot not group-ordered (%d of %d BHs within 2 R200c of their group): BH rows empty"
+                               % (near, total))
+    elif bh.get("count"):
+        out["note"].append("no GroupLenType: BHs not assigned to groups")
+
+    out["target_group"] = None
+    try:
+        j = cat.target_index()
+        gn = cat.group_of()
+        if j is not None and gn is not None:
+            out["target_group"] = int(gn[j])
+    except Exception:
+        pass
+    return out
+
+
+def plot_population_redshifts(output_dir, units, outpath, title=None, ncol=POP_NCOL):
+    """Fig 29: every FoF group at up to ``ncol`` redshifts (columns, chosen by
+    :func:`population_snapshots`).  Rows: (a) M_star vs M_group; (b) largest
+    individual BH accretion rate vs M_group; (c) most massive BH vs M_star with
+    the local relations of fig 05; (d) gas metallicity vs M_star.  Groups with
+    low-res particles are open grey circles (in a zoom they are the padding
+    region, not galaxies); the target galaxy's group is the large circle.  All
+    group quantities, as in Aklant's panels, so a group with satellites counts
+    their stars too."""
+    picks = population_snapshots(output_dir, units, ncol=ncol)
+    if not picks:
+        print("  [scaling] fig 29: no snapshot with a group catalogue near the target redshifts")
+        return None
+    pops = []
+    for num, z, zt in picks:
+        snap = io.Snapshot(output_dir, num, units=units)
+        pops.append((zt, snap, group_population(snap)))
+
+    rows = (("mgroup_msun", "mstar_msun", r"$M_{\rm group}$ [M$_\odot$]", r"$M_{\star,\rm group}$ [M$_\odot$]",
+             "(a) stars vs halo"),
+            ("mgroup_msun", "mdot_max_msun_per_yr", r"$M_{\rm group}$ [M$_\odot$]",
+             r"max individual $\dot M_{\rm BH}$ [M$_\odot$ yr$^{-1}$]", "(b) fastest-accreting BH"),
+            ("mstar_msun", "mbh_max_msun", r"$M_{\star,\rm group}$ [M$_\odot$]", r"most massive $M_{\rm BH}$ [M$_\odot$]",
+             "(c) most massive BH"),
+            ("mstar_msun", "zgas_solar", r"$M_{\star,\rm group}$ [M$_\odot$]", r"$Z_{\rm gas,group}/Z_\odot$",
+             "(d) gas metallicity"))
+    nc = len(pops)
+    fig, ax = plt.subplots(len(rows), nc, figsize=(3.3 * nc + 0.8, 3.0 * len(rows) + 0.6), squeeze=False)
+    grid = np.logspace(5.0, 14.5, 300)
+    for r, (xk, yk, xl, yl, lab) in enumerate(rows):
+        allx = np.concatenate([p[xk][np.isfinite(p[xk]) & (p[xk] > 0)] for _, _, p in pops if p.get("count")] or [[]])
+        ally = np.concatenate([p[yk][np.isfinite(p[yk]) & (p[yk] > 0)] for _, _, p in pops if p.get("count")] or [[]])
+        for c, (zt, snap, p) in enumerate(pops):
+            a = ax[r, c]
+            a.set_xscale("log")
+            a.set_yscale("log")
+            if p.get("count"):
+                x, y = p[xk], p[yk]
+                ok = np.isfinite(x) & np.isfinite(y) & (x > 0) & (y > 0)
+                cl, ct = ok & ~p["contaminated"], ok & p["contaminated"]
+                a.scatter(x[ct], y[ct], s=7, facecolor="none", edgecolor=PALETTE["grey"], lw=0.5, rasterized=True,
+                          label="has low-res particles (%d)" % ct.sum())
+                a.scatter(x[cl], y[cl], s=5, color="k", lw=0, rasterized=True, label="high-res groups (%d)" % cl.sum())
+                tg = p.get("target_group")
+                if tg is not None and tg < x.size and ok[tg]:
+                    a.scatter([x[tg]], [y[tg]], s=110, facecolor=PALETTE["vermillion"], edgecolor="white", lw=1.2,
+                              zorder=5, label="target galaxy's group")
+            if r == 0:
+                draw_smhm_2019(a, grid, snap.z, labels=(c == 0))
+                if c == 0:
+                    a.legend(fontsize=5.5, loc="lower right")
+            if r == 2:
+                draw_bh_jwst(a, grid, labels=(c == 0))
+                yk_ = obs.kormendy_ho13_mbh_mbulge(grid)
+                lo, hi = obs.scatter_band(yk_, obs.KORMENDY_HO_13_SCATTER)
+                shade_band(a, grid, lo, hi, PALETTE["vermillion"], alpha=0.12)
+                a.plot(grid, yk_, color=PALETTE["vermillion"], lw=1.0, label="Kormendy & Ho 13")
+                yr = obs.reines_volonteri15_agn(grid)
+                lo, hi = obs.scatter_band(yr, obs.REINES_VOLONTERI_15_SCATTER)
+                shade_band(a, grid, lo, hi, PALETTE["blue"], alpha=0.12)
+                a.plot(grid, yr, color=PALETTE["blue"], lw=1.0, label="Reines & Volonteri 15 (AGN)")
+                if c == 0:
+                    a.legend(fontsize=6, loc="lower right")
+            if allx.size:
+                a.set_xlim(allx.min() / 2.0, allx.max() * 2.0)
+            if ally.size:
+                a.set_ylim(ally.min() / 3.0, ally.max() * 3.0)
+            if r == 2:   # keep the JWST BHs (M* 4e7-3e9, M_BH 2e6-4e7) in view
+                x0, x1 = a.get_xlim()
+                y0, y1 = a.get_ylim()
+                a.set_xlim(min(x0, 1e7), max(x1, 1e10))
+                a.set_ylim(min(y0, 3e5), max(y1, 3e8))
+                label_ratio_lines(a)
+            if r == 0:
+                a.set_title("target $z$ = %g (snap %d, $z$ = %.2f)" % (zt, snap.num, snap.z), fontsize=8)
+            a.set_xlabel(xl, fontsize=8)
+            if c == 0:
+                a.set_ylabel(yl, fontsize=8)
+                label_panel(a, lab)
+            if p.get("note") and r == 1:
+                a.text(0.02, 0.02, "; ".join(p["note"]), transform=a.transAxes, fontsize=5.5, va="bottom",
+                       color=PALETTE["grey"], wrap=True)
+    fig.suptitle("%s  every FoF group, nearest snapshot within |dz| <= %g of each target; physical Msun"
+                 % (title or "", POP_DZ), y=0.997, fontsize=9)
+    fig.tight_layout()
+    return savefig(fig, outpath)
+
+
+# ---------------------------------------------------------------------------
+# Published references shared by figs 05 and 29
+# ---------------------------------------------------------------------------
+
+
+def draw_smhm_2019(a, grid, z, labels=True):
+    """Behroozi+19 (UniverseMachine) at ``z`` and Moster+18 (EMERGE) at the nearest
+    tabulated redshift, both against peak virial mass.  B19 is solid only where
+    its fit holds (10^10.5 <= Mpeak <= 10^15, z <= 10) and dashed elsewhere; above
+    the first maximum of the curve (the high-z fit turns over) it is not drawn,
+    nor at all beyond z = 12."""
+    if z <= 12.0:
+        y = obs.behroozi19_smhm(grid, z)
+        up = np.diff(np.log10(y)) > 0
+        stop = len(grid) if up.all() else int(np.argmin(up)) + 1
+        g, y = grid[:stop], y[:stop]
+        lo, hi = obs.BEHROOZI19_MPEAK_RANGE
+        fit = (g >= lo) & (g <= hi) & (obs.BEHROOZI19_Z_RANGE[0] <= z <= obs.BEHROOZI19_Z_RANGE[1])
+        a.plot(g, y, color=PALETTE["black"], lw=1.0, ls="--",
+               label=("Behroozi+19, extrapolated" if labels else None))
+        if fit.any():
+            a.plot(g[fit], y[fit], color=PALETTE["black"], lw=1.6,
+                   label=(r"Behroozi+19 (UniverseMachine), $z=%.1f$" % z if labels else None))
+    zr = obs.moster18_row_z(z)
+    a.plot(grid, obs.moster18_smhm(grid, zr), color=PALETTE["black"], lw=1.1, ls=":",
+           label=(r"Moster+18 (EMERGE), $z=%g$%s" % (zr, " (highest tabulated)" if z > 8.5 else "") if labels else None))
+
+
+def draw_bh_jwst(a, grid, labels=True, ratios=(0.1, 0.02, 1e-3)):
+    """Pacucci+23 JWST AGN relation (z = 4-7, +-0.69 dex), the individual high-z
+    BHs UHZ1, CEERS-1019 and GN-z11 with their quoted ranges, and constant
+    M_BH/M* guide lines."""
+    y = obs.pacucci23_mbh_mstar(grid)
+    lo, hi = obs.scatter_band(y, obs.PACUCCI_23_SCATTER)
+    shade_band(a, grid, lo, hi, PALETTE["orange"], alpha=0.15)
+    a.plot(grid, y, color=PALETTE["orange"], lw=1.4,
+           label=(r"Pacucci+23, JWST AGN $z=4$-7 ($\pm$%.2f dex)" % obs.PACUCCI_23_SCATTER if labels else None))
+    for r in ratios:
+        a.plot(grid, r * grid, color=PALETTE["grey"], lw=0.6, alpha=0.7, gid="ratio:%g" % r)
+    for name, z, lms, (mlo, mhi), lmb, (blo, bhi), ref in obs.JWST_BH_OBJECTS:
+        a.errorbar([10 ** lms], [10 ** lmb], xerr=[[10 ** lms - 10 ** mlo], [10 ** mhi - 10 ** lms]],
+                   yerr=[[10 ** lmb - 10 ** blo], [10 ** bhi - 10 ** lmb]], fmt="none", ecolor=PALETTE["orange"],
+                   elinewidth=0.7, zorder=6)
+        a.scatter([10 ** lms], [10 ** lmb], marker="*", s=120, color=PALETTE["yellow"], edgecolor="k", lw=0.7,
+                  zorder=7)
+        a.annotate("%s, $z$=%g" % (name, z), (10 ** lms, 10 ** lmb), xytext=(5, 3),
+                   textcoords="offset points", fontsize=6, zorder=7)
+
+
+def label_ratio_lines(a):
+    """Write M_BH/M* = r on each guide line of :func:`draw_bh_jwst` once the axis
+    limits are final: at 80 %, else 55 % or 30 % of the panel height (skipped if
+    the line is off the panel at all three)."""
+    (x0, x1), (y0, y1) = a.get_xlim(), a.get_ylim()
+    for ln in a.get_lines():
+        gid = ln.get_gid() or ""
+        if not gid.startswith("ratio:"):
+            continue
+        r = float(gid.split(":")[1])
+        for frac in (0.8, 0.55, 0.3):   # highest point of the line that is on the panel
+            ylab = 10 ** (np.log10(y0) + frac * (np.log10(y1) - np.log10(y0)))
+            x = ylab / r
+            if x0 < x < x1 / 1.5:
+                break
+        else:
+            continue
+        (px0, py0), (px1, py1) = a.transData.transform([(x, ylab), (x * 2.0, ylab * 2.0)])
+        ang = np.degrees(np.arctan2(py1 - py0, px1 - px0))
+        a.text(x, ylab, r"$M_{\rm BH}/M_\star=%g$" % r, fontsize=6, color=PALETTE["grey"], rotation=ang,
+               ha="center", va="bottom", rotation_mode="anchor")

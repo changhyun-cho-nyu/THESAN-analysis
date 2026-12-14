@@ -300,6 +300,24 @@ def main(argv=None):
     made += _try("bh tracks", bh_population.plot_tracks, logs_shown["details"], logs_shown["mergers"], units,
                  os.path.join(figdir, "17_bh_tracks.png"), params=params, title=title, hidden=len(hidden_ids),
                  summary=summary)
+    # fig 27 follows the target galaxy's BH (or --bh-id); all logs, so low-res
+    # progenitors that merged into it still count
+    final_bh = args.bh_id
+    if final_bh is None and last_snap is not None:
+        final_bh = (_try_value(galaxy.centre_on_bh, last_snap) or (None, {}))[1].get("bh_id")
+    made += _try("bh merger history", bh_population.plot_merger_history, logs["details"], logs["mergers"], units,
+                 os.path.join(figdir, "27_bh_merger_history.png"), final_id=final_bh, params=params,
+                 summary=summary, title=title, output_dir=out_dir)
+    made += _try("population at several redshifts", scaling.plot_population_redshifts, out_dir, units,
+                 os.path.join(figdir, "29_fof_population.png"), title=title)
+    # fig 30: where that BH's lineage sits relative to the tracked galaxy, 9 snapshots
+    journey_na = None
+    if not args.no_maps:
+        if final_bh is None:
+            journey_na = "no BH in the last snapshot to follow"
+        else:
+            made += _try("bh journey", maps.plot_bh_journey, out_dir, units, os.path.join(figdir, "30_bh_journey.png"),
+                         final_bh, mergers=logs["mergers"], track=track, title=title)
     if last_snap is not None and args.mesh_bhs > 0:
         made += _try("bh local mesh", local_mesh.local_mesh_page, last_snap, os.path.join(figdir, "18_bh_local_mesh.html"),
                      max_bhs=args.mesh_bhs, hide_lowres=hide_lowres)
@@ -334,6 +352,10 @@ def main(argv=None):
             made += _try("gas + UV", maps.plot_gas_uv, map_snap, centre, os.path.join(figdir, "21_gas_uv.png"),
                          extent_kpc=args.galaxy_extent, fallback_kpc=args.extent, title=title,
                          spectra_dir=args.spectra_dir, uv_recipe=args.uv_recipe)
+            made += _try("gas / stars / DM", maps.plot_halo_components, map_snap, centre,
+                         os.path.join(figdir, "26_halo_components.png"), fallback_kpc=args.extent, title=title)
+            made += _try("temperature / SFR / metallicity", maps.plot_halo_gas_properties, map_snap, centre,
+                         os.path.join(figdir, "28_halo_gas_properties.png"), fallback_kpc=args.extent, title=title)
             try:
                 print("  " + uv.catalogue_check(map_snap, args.spectra_dir))
             except Exception as exc:  # a diagnostic line only
@@ -361,6 +383,8 @@ def main(argv=None):
 
     # -- 6b. kinematics (22), density profile (23), metallicity (24, 25) ----
     unavailable = {}                        # figure id -> why this run cannot have it
+    if journey_na:
+        unavailable["30"] = journey_na
     if map_snap is None:
         unavailable.update(dict.fromkeys(("22", "23", "24", "25"), "needs a readable snapshot"))
     else:
@@ -410,9 +434,9 @@ def main(argv=None):
     made = [m for m in made if m]
     skipped = set()
     if args.no_maps:
-        skipped |= {"10", "11", "12", "13", "14", "20", "21"}
+        skipped |= {"10", "11", "12", "13", "14", "20", "21", "26", "28", "30"}
     if args.map_snap is not None and map_snap is None:
-        skipped |= {"10", "11", "12", "13", "14", "20", "21", "22", "23", "24", "25"}
+        skipped |= {"10", "11", "12", "13", "14", "20", "21", "22", "23", "24", "25", "26", "28"}
     if args.catalog_only:
         skipped |= {"01", "03"}
     if args.mesh_bhs <= 0:

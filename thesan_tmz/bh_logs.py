@@ -11,6 +11,8 @@ code changes.
                                       src/blackhole/blackhole_mdot.cc:431   (6 cols, default)
                                       src/blackhole/blackhole_mdot.cc:521   (8 cols, alpha disc)
                                       src/blackhole/blackhole_mdot.cc:637   (7 cols, torque)
+                                      SMUGGLE_BH_TMZ_dev blackhole_mdot.cc:623-636
+                                      (15 / 18 cols, OUTPUT_BLACKHOLE_KINEMATICS)
     blackhole_bipolar/blackhole_bipolar_<task>.txt
                                       src/blackhole/blackhole_mdot.cc:438
     blackhole_mergers/blackhole_mergers_<task>.txt
@@ -86,6 +88,23 @@ DETAILS_LAYOUTS = {
     10: ("torque", DETAILS_COLS_TORQUE),
 }
 
+#: blackhole_details with OUTPUT_BLACKHOLE_KINEMATICS -- SMUGGLE_BH_TMZ_dev
+#: blackhole_mdot.cc:623-636 (Aklant's builds).  The default six columns, then
+#: position, velocity and gravitational acceleration (15 columns); with
+#: BH_DF_DISCRETE also the discrete dynamical-friction acceleration (18).  This
+#: line is written only by blackhole_bondi_rate (Arepo2-TMZ-newbh
+#: blackhole_mdot.cc:526-541), i.e. with BH_BONDI_DEFAULT / BH_BONDI_DENSITY, and
+#: *instead of* the 6-column line; alpha-disc and torque builds never write it.
+#: Its first six columns are the default layout.  (A Bondi run restarted with
+#: the option switched has both 6- and 15/18-column rows; only the latter are
+#: read -- known gap, audit finding 6, not handled.)
+DETAILS_COLS_KIN = DETAILS_COLS_DEFAULT + ["x", "y", "z", "vx", "vy", "vz", "ax", "ay", "az"]
+DETAILS_COLS_KIN_DF = DETAILS_COLS_KIN + ["df_ax", "df_ay", "df_az"]
+DETAILS_KIN_LAYOUTS = {
+    15: ("default", DETAILS_COLS_KIN),
+    18: ("default", DETAILS_COLS_KIN_DF),
+}
+
 #: blackhole_bipolar -- mdot.cc:438
 BIPOLAR_COLS = [
     "id",
@@ -99,8 +118,17 @@ BIPOLAR_COLS = [
     "cold_fraction",  # BH_BipolarColdFraction
 ]
 
-#: blackhole_mergers -- mergers.cc:970
+#: blackhole_mergers -- blackhole_mergers.cc:1066-1073 / 1228-1235.  "mass_survivor"
+#: is the survivor's *dynamical* mass P.Mass in default builds (``mass = in->Mass``)
+#: but its BH_Mass with BRAHMA_SMUGGLE_BEHAVIOUR or RELATIVE_VELOCITY_CRITERION_FOR_MERGERS
+#: (:func:`merger_survivor_mass_is_bh_mass`); "mass_swallowed" is BH_Mass in every build.
 MERGER_COLS = ["task", "time", "id_survivor", "mass_survivor", "id_swallowed", "mass_swallowed"]
+
+#: blackhole_mergers with RELATIVE_VELOCITY_CRITERION_FOR_MERGERS -- SMUGGLE_BH_TMZ_dev
+#: blackhole_mergers.cc:1095/1263: the same six columns plus the pair's kinetic and
+#: potential energy used by the velocity criterion (8 columns).  Six-column logs
+#: get NaN in these two.
+MERGER_COLS_RELVEL = MERGER_COLS + ["k_energy", "p_energy"]
 
 #: sfr.txt -- starformation.cc:700
 SFR_COLS = [
@@ -126,7 +154,7 @@ ENERGY_COLS = (
 # ---------------------------------------------------------------------------
 
 
-def _read_numeric(path_or_paths, ncol_expected=None, id_prefix=None):
+def _read_numeric(path_or_paths, ncol_expected=None, id_prefix=None, skip_ncols=()):
     """Read whitespace-separated numbers, tolerating partially written lines.
 
     AREPO flushes but does not lock these files; a run that is still going, or
@@ -135,6 +163,9 @@ def _read_numeric(path_or_paths, ncol_expected=None, id_prefix=None):
     parseable floats, reporting how many were dropped.
 
     ``id_prefix`` strips a leading tag such as ``BH=`` from the first column.
+    Lines with a column count in ``skip_ncols`` are another, known record type
+    written to the same file; they are skipped without being counted as
+    malformed.
     """
     paths = [path_or_paths] if isinstance(path_or_paths, str) else list(path_or_paths)
     rows, n_bad = [], 0
@@ -149,6 +180,8 @@ def _read_numeric(path_or_paths, ncol_expected=None, id_prefix=None):
                 if id_prefix and line.startswith(id_prefix):
                     line = line[len(id_prefix) :]
                 parts = line.split()
+                if len(parts) in skip_ncols:
+                    continue
                 if ncol_expected is not None and len(parts) != ncol_expected:
                     n_bad += 1
                     continue
@@ -192,26 +225,70 @@ def read_blackholes_txt(output_dir):
 # ---------------------------------------------------------------------------
 
 
-def detect_details_layout(output_dir):
+def _all_numbers(tokens):
+    """True if every token parses as a float."""
+    try:
+        for t in tokens:
+            float(t)
+    except ValueError:
+        return False
+    return True
+
+
+def detect_details_layout(output_dir, max_lines=2000):
     """Return ('default'|'alpha'|'torque', columns) by counting columns.
 
     See DETAILS_LAYOUTS: default 6, alpha 11 (8 before AREPO 96552a745d),
-    torque 10 (7 before).  The counts are all different, so the layout is
+    torque 10 (7 before); and DETAILS_KIN_LAYOUTS: 15 / 18 with
+    OUTPUT_BLACKHOLE_KINEMATICS.  The counts are all different, so the layout is
     unambiguous from the file alone -- no need to know which Config.sh
     options were on.
+
+    The first ``max_lines`` complete BH lines are scanned: an alpha / torque
+    line anywhere wins; otherwise the kinematics layout; otherwise the default.
+    (Only Bondi builds write the kinematics line, in place of the 6-column one,
+    so in practice one layout is present.)
     """
     files = sorted(glob.glob(os.path.join(output_dir, "blackhole_details", "blackhole_details_*.txt")))
+    seen, unknown, n_read = set(), None, 0
     for p in files:
         with open(p, "r", errors="replace") as fh:
             for line in fh:
-                if line.startswith("BH="):
-                    n = len(line.split())
-                    if n in DETAILS_LAYOUTS:
-                        return DETAILS_LAYOUTS[n]
-                    raise ValueError(
-                        "unexpected blackhole_details column count: %d (known: %s) in %s"
-                        % (n, ", ".join(str(k) for k in sorted(DETAILS_LAYOUTS)), p)
-                    )
+                # A line without its newline is the cut-off end of a file that is
+                # still being written; a cut 18-column line can have 10 or 11
+                # columns and pass for a torque / alpha line, so it is not counted.
+                if not line.startswith("BH=") or not line.endswith("\n"):
+                    continue
+                # After a restart AREPO appends to a cut-off line, giving one
+                # merged line ("... 3e-BH=1001 0.0552 ...") of any length; counting
+                # it would pick the wrong layout and drop every real row.  Only
+                # lines that are all numbers after "BH=<id>" are counted.
+                tok = line.split()
+                if not _all_numbers(tok[1:]):
+                    continue
+                n = len(tok)
+                if n in DETAILS_LAYOUTS and n != len(DETAILS_COLS_DEFAULT):
+                    return DETAILS_LAYOUTS[n]  # alpha / torque model line
+                if n in DETAILS_LAYOUTS or n in DETAILS_KIN_LAYOUTS:
+                    seen.add(n)
+                elif unknown is None:
+                    unknown = (n, p)
+                n_read += 1
+                if n_read >= max_lines:
+                    break
+        if n_read >= max_lines:
+            break
+    for n in sorted(DETAILS_KIN_LAYOUTS, reverse=True):
+        if n in seen:
+            return DETAILS_KIN_LAYOUTS[n]
+    if seen:
+        return DETAILS_LAYOUTS[len(DETAILS_COLS_DEFAULT)]
+    if unknown is not None:
+        known = sorted(list(DETAILS_LAYOUTS) + list(DETAILS_KIN_LAYOUTS))
+        raise ValueError(
+            "unexpected blackhole_details column count: %d (known: %s) in %s"
+            % (unknown[0], ", ".join(str(k) for k in known), unknown[1])
+        )
     return "default", DETAILS_COLS_DEFAULT
 
 
@@ -228,7 +305,11 @@ def read_bh_details(output_dir, layout=None):
         cols = {"default": DETAILS_COLS_DEFAULT, "alpha": DETAILS_COLS_ALPHA, "torque": DETAILS_COLS_TORQUE}[layout]
 
     files = sorted(glob.glob(os.path.join(output_dir, "blackhole_details", "blackhole_details_*.txt")))
-    arr = _read_numeric(files, ncol_expected=len(cols), id_prefix="BH=")
+    # 15/18-column kinematics lines are a known record of Bondi builds, never of
+    # alpha / torque ones (see DETAILS_COLS_KIN); skipping them in an alpha /
+    # torque read only keeps the malformed-line count honest.
+    skip = set(DETAILS_KIN_LAYOUTS) - {len(cols)}
+    arr = _read_numeric(files, ncol_expected=len(cols), id_prefix="BH=", skip_ncols=skip)
     d = _as_dict(arr, cols)
     d["_layout"] = layout
     if d["time"].size:
@@ -269,10 +350,25 @@ def read_bh_mergers(output_dir):
     mergers.cc wrote its columns without separators ("...123450.001..."), so
     those rows are unparseable and are reported as malformed.  Logs written
     after the fix parse cleanly.
+
+    Reads both the 6-column log and the 8-column one of
+    RELATIVE_VELOCITY_CRITERION_FOR_MERGERS (MERGER_COLS_RELVEL); the two energy
+    columns are always present, NaN for 6-column rows.
     """
     files = sorted(glob.glob(os.path.join(output_dir, "blackhole_mergers", "blackhole_mergers_*.txt")))
-    arr = _read_numeric(files, ncol_expected=len(MERGER_COLS))
-    return _sort_by_time(_as_dict(arr, MERGER_COLS))
+    n6, n8 = len(MERGER_COLS), len(MERGER_COLS_RELVEL)
+    a6 = _read_numeric(files, ncol_expected=n6, skip_ncols=(n8,))
+    a8 = _read_numeric(files, ncol_expected=n8, skip_ncols=(n6,))
+    if a6.size and a8.size:
+        a6 = np.hstack([a6, np.full((len(a6), n8 - n6), np.nan)])
+        arr = np.vstack([a6, a8])
+    else:
+        arr = a8 if a8.size else a6
+    cols = MERGER_COLS_RELVEL if (a8.size or not a6.size) else MERGER_COLS
+    d = _as_dict(arr if arr.size else np.zeros((0, n8)), cols)
+    for c in MERGER_COLS_RELVEL[n6:]:
+        d.setdefault(c, np.full(d["time"].size, np.nan))
+    return _sort_by_time(d)
 
 
 # ---------------------------------------------------------------------------
@@ -306,6 +402,45 @@ def drop_bhs(table, ids, id_keys=("id",)):
     keep = ~drop
     return {k: (v[keep] if isinstance(v, np.ndarray) and v.ndim >= 1 and v.shape[0] == keep.size else v)
             for k, v in table.items()}
+
+
+def merger_survivor_mass_is_bh_mass(config):
+    """True if this build logs the survivor's BH_Mass in ``mass_survivor``;
+    False if it logs the dynamical mass P.Mass (default builds)."""
+    cfg = config or {}
+    return any(o in cfg for o in ("BRAHMA_SMUGGLE_BEHAVIOUR", "RELATIVE_VELOCITY_CRITERION_FOR_MERGERS"))
+
+
+def progenitor_tree(mergers, final_id):
+    """Every merger that built ``final_id``: walk ``blackhole_mergers`` back from
+    it (survivor <- swallowed), then from each swallowed BH, and so on.
+
+    Returns ``(events, ids)``: events as a list of ``(time, id_survivor,
+    id_swallowed, mass_survivor, mass_swallowed)`` in time order (each pair once;
+    masses in code units, as logged -- see MERGER_COLS for what mass_survivor is), and the set of IDs in the tree including
+    ``final_id``.  A swallowed BH no longer exists, so its own mergers are all
+    earlier; ``visited`` guards against a log that repeats an ID."""
+    final_id = int(final_id)
+    ids, events, seen = {final_id}, [], set()
+    if mergers is None or np.size(mergers.get("time", [])) == 0:
+        return events, ids
+    surv = np.asarray(mergers["id_survivor"]).astype(np.int64)
+    swal = np.asarray(mergers["id_swallowed"]).astype(np.int64)
+    queue = [final_id]
+    while queue:
+        cur = queue.pop()
+        for k in np.where(surv == cur)[0]:
+            pair = (int(surv[k]), int(swal[k]))
+            if pair in seen:
+                continue
+            seen.add(pair)
+            events.append((float(mergers["time"][k]), pair[0], pair[1],
+                           float(mergers["mass_survivor"][k]), float(mergers["mass_swallowed"][k])))
+            if pair[1] not in ids:
+                ids.add(pair[1])
+                queue.append(pair[1])
+    events.sort()
+    return events, ids
 
 
 def most_massive_bh_id(details):

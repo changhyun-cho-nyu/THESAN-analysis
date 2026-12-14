@@ -59,6 +59,13 @@ BIPOLAR_PARAMS = [
     "BlackHoleFeedbackFactor",
     "BlackHoleAccretionFactor",
     "BlackHoleEddingtonFactor",
+    # early growth of promoted seeds (PROMOTE_UNRESOLVED_SEEDS_TO_BLACK_HOLES; fig 27 rebuilds the boost)
+    "EmbBHEarlyGrowthProb",
+    "EmbBHEarlyGrowthTimeMyr",
+    "EmbBHEarlyGrowthMinSeedMassMsun",
+    "EmbBHEarlyGrowthCapMinMassMsun",
+    "EmbeddedBlackHoleAccretionFactorBoost",
+    "EmbeddedBlackHoleEddingtonFactorBoost",
 ]
 
 
@@ -477,12 +484,18 @@ def _enforced_mdot(mdot_raw, mbh, units, params=None, summary=None):
     (``blackhole_freefall_limit``), which needs the gas around the BH and is
     not in the log -- so the raw rate is returned and ``note`` says so.
 
+    Without a known Eddington efficiency (``units.eddington_efficiency`` None)
+    there is no rate to cap at: the raw rate is returned and ``note`` says so.
+
     Returns ``(mdot, eddington_capped, note)`` in Msun/yr.
     """
     cfg = (summary or {}).get("config") or {}
     if io.has_option(cfg, "BH_NO_EDDINGTON_LIMIT"):
         return mdot_raw, False, ("no Eddington cap in this build (BH_NO_EDDINGTON_LIMIT): raw rates; "
                                  "the free-fall cap the code applies instead cannot be rebuilt from the log")
+    if units.eddington_efficiency is None:   # no BlackHoleRadiativeEfficiency: no Eddington rate to cap at
+        return mdot_raw, False, ("Eddington efficiency unknown (no BlackHoleRadiativeEfficiency in the snapshot): "
+                                 "raw rates, cap not applied")
     edd_factor = float(params.get("BlackHoleEddingtonFactor", 1.0)) if params else 1.0
     edd = units.eddington_rate_msun_per_yr(np.maximum(mbh, 1e-30))  # the run's own efficiency
     with np.errstate(invalid="ignore"):
@@ -930,6 +943,9 @@ def check_mode_switch(details, inj, units, params, summary=None):
     thr = float(params.get("BHBipolarInjEddThreshold", np.nan))
     if not np.isfinite(thr):
         return "mode-switch check: BHBipolarInjEddThreshold is not among the run's parameters (single-mode build)."
+    if units.eddington_efficiency is None:
+        return ("mode-switch check: Eddington efficiency unknown (no BlackHoleRadiativeEfficiency in the snapshot), "
+                "so lambda_Edd and the predicted split cannot be computed.")
 
     caveats = (summary or {}).get("mdot_caveats") or []
 
@@ -1158,6 +1174,11 @@ FIGURE_REQUIREMENTS = (
     ("23", "density_profile", "a snapshot whose catalogue has SubhaloOffsetType (group-ordered)"),
     ("24", "stellar_mzr", "a catalogue with SubhaloStarMetallicityHalfRad"),
     ("25", "iron", "a catalogue (stellar [Fe/H] needs SubhaloOffsetType and GFM_Metals)"),
+    ("26", "halo_components", "a readable snapshot with gas, stars or high-resolution DM"),
+    ("27", "bh_merger_history", "blackhole_details (mergers from blackhole_mergers)"),
+    ("28", "halo_gas_properties", "a readable snapshot with gas"),
+    ("29", "fof_population", "group catalogues near z = 14, 12, 10, 8, 6, 4, 2, 1, 0.5 or 0"),
+    ("30", "bh_journey", "snapshots with the final BH and stars (lineage from blackhole_mergers)"),
 )
 
 NOT_APPLICABLE = "n/a"
@@ -1221,7 +1242,7 @@ def figure_applicability(summary, logs, produced, has_snapshots=True, has_histor
                   "the snapshot instead")
         elif fid in ("01", "03") and not has_history:
             na = "needs the particle snapshot history, which was not built"
-        elif fid in ("10", "11", "12", "13", "14", "20", "21") and not has_snapshots:
+        elif fid in ("10", "11", "12", "13", "14", "20", "21", "26", "28", "30") and not has_snapshots:
             na = "needs a readable snapshot"
         elif unavailable and unavailable.get(fid):
             na = unavailable[fid]
@@ -1233,7 +1254,7 @@ def figure_applicability(summary, logs, produced, has_snapshots=True, has_histor
             na = "needs a readable snapshot"
         elif fid == "18" and _mesh_missing():
             na = "the 3D page needs %s (pip install %s)" % (" and ".join(_mesh_missing()), " ".join(_mesh_missing()))
-        elif fid == "15" and not has_catalog:
+        elif fid in ("15", "29") and not has_catalog:
             na = "needs a Subfind group catalogue"
 
         if made:

@@ -590,6 +590,242 @@ def plot_gas_uv(snap, centre, outpath, extent_kpc=None, npix=400, title=None, ax
     return savefig(fig, outpath, facecolor=bg)
 
 
+#: fig 26 frame: half-width = HALO_VIEW_FRAC_R200 x R200c of the target galaxy's
+#: host halo -- about 35 kpc for a Milky-Way halo at z = 0, so the DM halo and
+#: the gas around the disc are in the frame, not only the stellar body of fig 20.
+HALO_VIEW_FRAC_R200 = 0.15
+
+#: fig 26 rows: (label, colour map, colour-bar quantity)
+HALO_VIEW_ROWS = (
+    ("gas", "inferno", r"$\Sigma_{\rm gas}$"),
+    ("stars", "gray", r"$\Sigma_\star$"),
+    ("dark matter", "viridis", r"$\Sigma_{\rm DM}$"),
+)
+
+
+def halo_view_extent_kpc(snap, fallback_kpc=20.0):
+    """Half-width of fig 26 (physical kpc) and a description: HALO_VIEW_FRAC_R200
+    x R200c of the host halo of the target galaxy (Subfind).  ``fallback_kpc``
+    without a catalogue or R200c."""
+    r200 = None
+    try:
+        from . import catalog
+
+        cat = catalog.load(snap)
+        j = cat.target_index() if cat is not None else None
+        r200 = cat.properties(j).get("r200c_kpc") if j is not None else None
+    except Exception:
+        r200 = None
+    if not r200 or not r200 > 0:
+        return fallback_kpc, "%.3g kpc (no R$_{200c}$ in the catalogue; --extent)" % fallback_kpc
+    e = HALO_VIEW_FRAC_R200 * r200
+    return e, "%.3g kpc = %g R$_{200c}$ (R$_{200c}$ = %.3g kpc)" % (e, HALO_VIEW_FRAC_R200, r200)
+
+
+def halo_view_rows(snap, centre, extent_kpc, R=None):
+    """The rows of fig 26 as ``(label, positions, weights, h)`` in the frame
+    rotated by ``R``, plus notes on rows left out.  Gas cells are spread over
+    their own size (as fig 20); star and high-resolution DM particles over the
+    distance to their STAR_KNN-th nearest neighbour of the same kind."""
+    u, a = snap.units, snap.a
+    L = u.length_to_kpc(a)
+    R = np.eye(3) if R is None else R
+    rows, notes = [], []
+    reach = 3.0 * extent_kpc          # the cube (any orientation) plus a margin for the k-NN distances
+
+    gas = snap.part(io.PT_GAS, ["Coordinates", "Masses", "Density"])
+    if gas.get("count"):
+        rel = io.periodic_delta(gas["Coordinates"], centre, snap.boxsize) * L
+        hgas = gas_hsml_kpc(gas, u, a)
+        near = np.linalg.norm(rel, axis=1) - hgas <= np.sqrt(3.0) * extent_kpc   # kernel reaches the cube
+        rows.append(("gas", rel[near] @ R.T, gas["Masses"][near] * u.mass_to_msun, hgas[near]))
+    else:
+        notes.append("no gas")
+
+    st = snap.part(io.PT_STAR, ["Coordinates", "Masses", "GFM_StellarFormationTime"])
+    if st.get("count"):
+        rel = io.periodic_delta(st["Coordinates"], centre, snap.boxsize) * L
+        near = np.linalg.norm(rel, axis=1) <= reach
+        if "GFM_StellarFormationTime" in st:
+            near &= np.asarray(st["GFM_StellarFormationTime"], dtype=np.float64) > 0   # wind particles are not stars
+        if near.sum() > STAR_KNN:
+            rel = rel[near] @ R.T
+            rows.append(("stars", rel, st["Masses"][near] * u.mass_to_msun, star_smoothing_kpc(rel)))
+        else:
+            notes.append("%d stars in the frame: stars row left out" % int(near.sum()))
+    else:
+        notes.append("no stars")
+
+    dm = snap.part(io.PT_DM, ["Coordinates", "Masses"])
+    if dm.get("count"):
+        rel = io.periodic_delta(dm["Coordinates"], centre, snap.boxsize) * L
+        near = np.linalg.norm(rel, axis=1) <= reach
+        if near.sum() > STAR_KNN:
+            rel = rel[near] @ R.T
+            rows.append(("dark matter", rel, dm["Masses"][near] * u.mass_to_msun, star_smoothing_kpc(rel)))
+        else:
+            notes.append("%d DM particles in the frame: DM row left out" % int(near.sum()))
+    else:
+        notes.append("no high-resolution DM")
+    return rows, notes
+
+
+def plot_halo_components(snap, centre, outpath, extent_kpc=None, npix=400, title=None, axis=None, fallback_kpc=20.0):
+    """Fig 26: gas, stars and dark matter (rows), face-on (left) and edge-on
+    (right), in the galaxy's own spin frame (the same axis as fig 20).  The frame
+    is halo-scale: HALO_VIEW_FRAC_R200 x R200c each side
+    (:func:`halo_view_extent_kpc`), and the slab is as deep as it is wide.  Each
+    row has its own colour map and shows four decades below its brightest
+    pixels.  A row that cannot be made is left out and the title says why."""
+    if extent_kpc is None:
+        extent_kpc, scale = halo_view_extent_kpc(snap, fallback_kpc)
+    else:
+        scale = "%.3g kpc (set by hand)" % extent_kpc
+    c = tuple(np.asarray(centre, dtype=np.float64).tolist())
+    info = {"from": "given"}
+    if axis is None:
+        axis, info = _shared(snap, ("axis", c), lambda: galaxy_axis(snap, centre))
+    R = rotation_to_axis(axis) if axis is not None else np.eye(3)
+    frame = ("galaxy frame, spin from %s within %.3g kpc" % (info["from"], info.get("radius_kpc", np.nan))
+             if axis is not None else "simulation frame (no galaxy spin found)")
+    rows, notes = halo_view_rows(snap, centre, extent_kpc, R)
+    if not rows:
+        print("  [maps] gas / stars / DM view skipped: %s" % "; ".join(notes))
+        return None
+
+    bg, fg = "black", "white"
+    unit, f = ("pc", 1e3) if extent_kpc < 1.0 else ("kpc", 1.0)
+    per, area = (1e-6, "pc$^{-2}$") if unit == "pc" else (1.0, "kpc$^{-2}$")
+    ext = (-f * extent_kpc, f * extent_kpc, -f * extent_kpc, f * extent_kpc)
+    bar = scale_bar_length(2.0 * f * extent_kpc)
+    style = {name: (cm, q) for name, cm, q in HALO_VIEW_ROWS}
+    nrow = len(rows)
+    fig, ax = plt.subplots(nrow, 2, figsize=(8.0, 4.0 * nrow + 0.7), squeeze=False, facecolor=bg,
+                           gridspec_kw=dict(wspace=0.015, hspace=0.015, left=0.01, right=0.99, bottom=0.01,
+                                            top=1.0 - 0.7 / (4.0 * nrow + 0.7)))
+    for i, (name, rel, w, h) in enumerate(rows):
+        cname, q = style[name]
+        cmap = plt.get_cmap(cname).copy()
+        cmap.set_bad(bg)
+        cmap.set_under(bg)
+        imgs = [project_adaptive(rel, w, h, extent_kpc, npix, depth_kpc=extent_kpc, plane=pl, normal=nm)[0] * per
+                for pl, nm in (((0, 1), 2), ((0, 2), 1))]
+        vmax = max(np.nanpercentile(im[im > 0], 99.9) if (im > 0).any() else 1.0 for im in imgs)
+        norm = LogNorm(vmin=vmax * 1e-4, vmax=vmax)
+        for j, (img, vname) in enumerate(zip(imgs, ("face-on", "edge-on"))):
+            im = ax[i, j].imshow(np.where(img > 0, img, np.nan), origin="lower", extent=ext, norm=norm, cmap=cmap)
+            dark_panel(ax[i, j], "%s, %s" % (name, vname), bar, unit, ext, spin_arrow=(j == 1 and axis is not None),
+                       bg=bg, fg=fg)
+        inset_colorbar(fig, ax[i, 0], im, r"%s [M$_\odot$ %s]" % (q, area), color=fg)
+    head = "%s   z = %.2f   (%s)\nhalf-width %s%s" % (title or "", snap.z, frame, scale, "".join("\n" + n for n in notes))
+    fig.suptitle(head, y=0.998, fontsize=8, color=fg, va="top")
+    return savefig(fig, outpath, facecolor=bg)
+
+
+def plot_halo_gas_properties(snap, centre, outpath, extent_kpc=None, npix=400, title=None, axis=None,
+                             fallback_kpc=20.0):
+    """Fig 28: the gas of fig 26's frame (same axis, same 0.15 R200c
+    half-width), face-on (left) and edge-on (right).  Rows: mass-weighted
+    temperature, star-formation-rate surface density, mass-weighted gas
+    metallicity in units of the build's solar value
+    (:func:`metallicity.solar_z`).  Each cell is spread over its own size, as in
+    fig 26; a pixel no cell reaches is black.  Temperature and metallicity use
+    the 0.5-99.9 percentile range of the two views; SFR shows four decades
+    below its brightest pixels.  A row whose field is not in the snapshot is
+    left out and the title says why."""
+    from .metallicity import solar_z
+
+    if extent_kpc is None:
+        extent_kpc, scale = halo_view_extent_kpc(snap, fallback_kpc)
+    else:
+        scale = "%.3g kpc (set by hand)" % extent_kpc
+    c = tuple(np.asarray(centre, dtype=np.float64).tolist())
+    info = {"from": "given"}
+    if axis is None:
+        axis, info = _shared(snap, ("axis", c), lambda: galaxy_axis(snap, centre))
+    R = rotation_to_axis(axis) if axis is not None else np.eye(3)
+    frame = ("galaxy frame, spin from %s within %.3g kpc" % (info["from"], info.get("radius_kpc", np.nan))
+             if axis is not None else "simulation frame (no galaxy spin found)")
+
+    u, a = snap.units, snap.a
+    gas = snap.part(io.PT_GAS, ["Coordinates", "Masses", "Density", "InternalEnergy", "ElectronAbundance",
+                                "StarFormationRate", "GFM_Metallicity"])
+    if not gas.get("count"):
+        print("  [maps] temperature / SFR / metallicity view skipped: no gas")
+        return None
+    rel = io.periodic_delta(gas["Coordinates"], centre, snap.boxsize) * u.length_to_kpc(a)
+    hgas = gas_hsml_kpc(gas, u, a)
+    near = np.linalg.norm(rel, axis=1) - hgas <= np.sqrt(3.0) * extent_kpc      # kernel reaches the cube
+    rel, h, m = rel[near] @ R.T, hgas[near], gas["Masses"][near] * u.mass_to_msun
+
+    unit, f = ("pc", 1e3) if extent_kpc < 1.0 else ("kpc", 1.0)
+    per, area = (1e-6, "pc$^{-2}$") if unit == "pc" else (1.0, "kpc$^{-2}$")
+    # rows: (label, weights, values or None for a surface density, colour map, colour-bar label, how scaled)
+    rows, notes = [], []
+    if "InternalEnergy" in gas:
+        T = u.temperature(gas["InternalEnergy"][near], gas["ElectronAbundance"][near] if "ElectronAbundance" in gas
+                          else None)
+        rows.append(("temperature", m, T, "inferno", "mass-weighted $T$ [K]", "range"))
+    else:
+        notes.append("no InternalEnergy: temperature row left out")
+    if "StarFormationRate" in gas:
+        sfr = np.asarray(gas["StarFormationRate"][near], dtype=np.float64)   # AREPO writes Msun/yr
+        if (sfr > 0).any():
+            rows.append(("star formation", sfr, None, "magma",
+                         r"$\Sigma_{\rm SFR}$ [M$_\odot$ yr$^{-1}$ %s]" % area, "decades"))
+        else:
+            notes.append("no star-forming gas in the frame: SFR row left out")
+    else:
+        notes.append("no StarFormationRate: SFR row left out")
+    if "GFM_Metallicity" in gas:
+        zsun = solar_z(snap)
+        rows.append(("metallicity", m, np.asarray(gas["GFM_Metallicity"][near], dtype=np.float64) / zsun, "viridis",
+                     r"mass-weighted $Z_{\rm gas}/Z_\odot$ ($Z_\odot$ = %g)" % zsun, "range"))
+    else:
+        notes.append("no GFM_Metallicity: metallicity row left out")
+    if not rows:
+        print("  [maps] temperature / SFR / metallicity view skipped: %s" % "; ".join(notes))
+        return None
+
+    bg, fg = "black", "white"
+    ext = (-f * extent_kpc, f * extent_kpc, -f * extent_kpc, f * extent_kpc)
+    bar = scale_bar_length(2.0 * f * extent_kpc)
+    nrow = len(rows)
+    fig, ax = plt.subplots(nrow, 2, figsize=(8.0, 4.0 * nrow + 0.7), squeeze=False, facecolor=bg,
+                           gridspec_kw=dict(wspace=0.015, hspace=0.015, left=0.01, right=0.99, bottom=0.01,
+                                            top=1.0 - 0.7 / (4.0 * nrow + 0.7)))
+    for i, (name, w, vals, cname, cbl, how) in enumerate(rows):
+        cmap = plt.get_cmap(cname).copy()
+        cmap.set_bad(bg)
+        cmap.set_under(bg)
+        imgs = [project_adaptive(rel, w, h, extent_kpc, npix, depth_kpc=extent_kpc, plane=pl, normal=nm,
+                                 values=vals)[0] for pl, nm in (((0, 1), 2), ((0, 2), 1))]
+        if vals is None:
+            imgs = [im * per for im in imgs]
+        good = np.concatenate([im[np.isfinite(im) & (im > 0)] for im in imgs])
+        if good.size == 0:
+            vmin, vmax = 1.0, 10.0
+        elif how == "decades":
+            vmax = np.percentile(good, 99.9)
+            vmin = vmax * 1e-4
+        else:
+            vmin, vmax = np.percentile(good, 0.5), np.percentile(good, 99.9)
+            if vmax < 100.0 * vmin:                # at least two decades, so the log colour bar has major ticks
+                mid = np.sqrt(vmin * vmax)
+                vmin, vmax = mid / 10.0, mid * 10.0
+        norm = LogNorm(vmin=vmin, vmax=max(vmax, vmin * 1.0001))
+        for j, (img, vname) in enumerate(zip(imgs, ("face-on", "edge-on"))):
+            im = ax[i, j].imshow(np.where(np.isfinite(img) & (img > 0), img, np.nan), origin="lower", extent=ext,
+                                 norm=norm, cmap=cmap)
+            dark_panel(ax[i, j], "%s, %s" % (name, vname), bar, unit, ext, spin_arrow=(j == 1 and axis is not None),
+                       bg=bg, fg=fg)
+        inset_colorbar(fig, ax[i, 0], im, cbl, color=fg)
+    head = "%s   z = %.2f   (%s)\ngas only; half-width %s%s" % (title or "", snap.z, frame, scale,
+                                                               "".join("\n" + n for n in notes))
+    fig.suptitle(head, y=0.998, fontsize=8, color=fg, va="top")
+    return savefig(fig, outpath, facecolor=bg)
+
+
 def scale_bar_length(width):
     """A round bar length (1, 2 or 5 x 10^n) of at most a quarter of ``width``."""
     if not width > 0:
@@ -840,3 +1076,274 @@ def plot_radial_profiles(snap, centre, outpath, rmax_kpc=50.0, title=None):
     fig.suptitle("%s   z = %.2f" % (title or "", snap.z), y=0.99)
     fig.tight_layout()
     return savefig(fig, outpath)
+
+
+# ---------------------------------------------------------------------------
+# Fig 30: the BH journey -- where the main BH's lineage sits, snapshot by snapshot
+# ---------------------------------------------------------------------------
+
+JOURNEY_HALF_KPC = 12.0      # frame half-width (physical kpc): 24 kpc wide, slab as deep
+JOURNEY_NPANEL = 9           # 3 x 3 snapshots
+JOURNEY_C_RADIUS_KPC = 2.0   # C = stars within this of the final BH at the last snapshot
+JOURNEY_C_MIN_STARS = 20
+
+
+def journey_snapshots(output_dir, first_num=None, n=JOURNEY_NPANEL):
+    """``n`` snapshots evenly spaced from ``first_num`` (default: the first
+    snapshot) to the last, the last always included."""
+    nums = np.asarray(io.available_snapshots(output_dir))
+    if first_num is not None:
+        nums = nums[nums >= first_num]
+    if len(nums) <= n:
+        return [int(x) for x in nums]
+    idx = np.unique(np.round(np.linspace(0, len(nums) - 1, n)).astype(int))
+    return [int(nums[i]) for i in idx]
+
+
+def _journey_frame_snap(output_dir, num, units, track, lineage_ids, c_ids):
+    """Everything fig 30 needs from one snapshot, in physical kpc relative to A."""
+    from . import catalog as catalog_mod
+    snap = io.Snapshot(output_dir, num, units=units)
+    u, a = snap.units, snap.a
+    L = u.length_to_kpc(a)
+    out = {"num": num, "z": snap.z, "notes": []}
+
+    # A: the tracked galaxy (DM core of coretrack), else the catalogue's target galaxy
+    cat, sub_a = None, None
+    try:
+        cat = catalog_mod.load(snap)
+    except Exception:
+        cat = None
+    if track is not None and num in track:
+        sub_a, cen_a = track[num]
+        out["a_from"] = "core track"
+    elif cat is not None and cat.n_sub:
+        sub_a = cat.target_index()
+        cen_a = np.asarray(cat.s("pos"))[sub_a]
+        out["a_from"] = "catalogue target"
+    else:
+        return None
+    cen_a = np.asarray(cen_a, dtype=np.float64)
+    rel = lambda p: io.periodic_delta(np.atleast_2d(p), cen_a, snap.boxsize) * L
+
+    # group centre and B (the group's central, when it is not A itself)
+    out["group"] = out["b"] = None
+    if cat is not None and cat.n_sub and sub_a is not None and 0 <= int(sub_a) < cat.n_sub:
+        gn = cat.group_of()
+        first = cat.g("firstsub")
+        if gn is not None:
+            g = int(gn[int(sub_a)])
+            gpos = cat.g("pos")
+            if gpos is not None:
+                out["group"] = rel(np.asarray(gpos)[g])[0]
+            if first is not None and int(first[g]) >= 0 and int(first[g]) != int(sub_a):
+                out["b"] = rel(np.asarray(cat.s("pos"))[int(first[g])])[0]
+
+    # stars: the map, and C (the final BH's host stars, found again by ID)
+    st = snap.part(io.PT_STAR, ["Coordinates", "Masses", "ParticleIDs", "GFM_StellarFormationTime"], cache=False)
+    out["stars"] = None
+    out["c"] = None
+    if st.get("count"):
+        r = rel(st["Coordinates"])
+        ok = np.ones(len(r), dtype=bool)
+        if "GFM_StellarFormationTime" in st:
+            ok = np.asarray(st["GFM_StellarFormationTime"], dtype=np.float64) > 0
+        near = ok & (np.max(np.abs(r), axis=1) <= 2.0 * JOURNEY_HALF_KPC)
+        if near.sum() > STAR_KNN:
+            out["stars"] = (r[near], st["Masses"][near] * u.mass_to_msun, star_smoothing_kpc(r[near]))
+        if c_ids is not None and "ParticleIDs" in st:
+            m = ok & np.isin(st["ParticleIDs"], c_ids)
+            if m.sum() >= JOURNEY_C_MIN_STARS:
+                from .galaxy import shrinking_sphere
+                rc, mc = r[m], np.asarray(st["Masses"][m], dtype=np.float64)
+                c0 = np.median(rc, axis=0)
+                out["c"] = shrinking_sphere(rc, mc, c0, np.max(np.linalg.norm(rc - c0, axis=1)),
+                                            min_particles=JOURNEY_C_MIN_STARS)
+                out["c_nstar"] = int(m.sum())
+    else:
+        out["notes"].append("no stars")
+
+    # BHs: the lineage BH (most massive progenitor of the final BH present), the rest
+    bh = snap.part(io.PT_BH, ["Coordinates", "ParticleIDs", "BH_Mass"], cache=False)
+    out["lineage"], out["others"] = None, np.zeros((0, 3))
+    if bh.get("count") and "ParticleIDs" in bh:
+        r = rel(bh["Coordinates"])
+        ids = np.asarray(bh["ParticleIDs"]).astype(np.int64)
+        mb = np.asarray(bh["BH_Mass"], dtype=np.float64) * u.mass_to_msun
+        isl = np.isin(ids, np.fromiter(lineage_ids, dtype=np.int64)) if lineage_ids else np.zeros(len(ids), bool)
+        k = None
+        if isl.any():
+            k = int(np.flatnonzero(isl)[np.argmax(mb[isl])])
+            out["lineage"] = (int(ids[k]), float(mb[k]), r[k])
+        rest = np.ones(len(ids), dtype=bool)
+        if k is not None:
+            rest[k] = False
+        out["others"] = r[rest]
+        out["n_bh_frame"] = int(np.sum(np.max(np.abs(r), axis=1) <= JOURNEY_HALF_KPC))
+    return out
+
+
+def plot_bh_journey(output_dir, units, outpath, final_id, mergers=None, track=None, title=None, npix=300):
+    """Fig 30: where the main BH's lineage sits, at up to JOURNEY_NPANEL snapshots
+    from the first one holding a progenitor to the last.  Each panel is the
+    stellar surface density (x-y, simulation axes, slab as deep as wide),
+    JOURNEY_HALF_KPC each side of galaxy A, with:
+
+    * A -- the target galaxy (the coretrack DM core; else the catalogue target);
+    * red star -- the lineage BH: the most massive BH present that is the final
+      BH or one of its progenitors (:func:`bh_logs.progenitor_tree`), so its ID
+      changes where a more massive progenitor merged in;
+    * C (open circle) -- the galaxy hosting the final BH at the last snapshot,
+      found again at each snapshot as the shrinking-sphere centre of those of
+      its stars (within JOURNEY_C_RADIUS_KPC of the BH) that exist already;
+    * B (cyan cross) -- the central galaxy of A's FoF group, when that is not A;
+    * small diamonds -- every other BH.
+
+    The header of each panel gives the lineage BH's ID, mass and distance from A,
+    from C and from the group centre (GroupPos); markers outside the frame are
+    listed in the lower right with their distance."""
+    from . import bh_logs
+    if final_id is None:
+        print("  [maps] BH journey skipped: no final BH (no BH in the last snapshot)")
+        return None
+    lineage_ids = {int(final_id)}
+    if mergers is not None and len(mergers.get("time", [])):
+        _, ids = bh_logs.progenitor_tree(mergers, int(final_id))
+        lineage_ids |= {int(i) for i in ids}
+
+    nums_all = io.available_snapshots(output_dir)
+    if not nums_all:
+        return None
+    last = io.Snapshot(output_dir, nums_all[-1], units=units)
+    L = last.units.length_to_kpc(last.a)
+    bh = last.part(io.PT_BH, ["Coordinates", "ParticleIDs"], cache=False)
+    c_ids = None
+    if bh.get("count") and "ParticleIDs" in bh:
+        k = np.flatnonzero(np.asarray(bh["ParticleIDs"]).astype(np.int64) == int(final_id))
+        st = last.part(io.PT_STAR, ["Coordinates", "ParticleIDs"], cache=False)
+        if len(k) and st.get("count") and "ParticleIDs" in st:
+            d = io.radius_from(st["Coordinates"], bh["Coordinates"][k[0]], last.boxsize) * L
+            c_ids = np.asarray(st["ParticleIDs"])[d <= JOURNEY_C_RADIUS_KPC]
+            if c_ids.size < JOURNEY_C_MIN_STARS:
+                c_ids = None
+
+    # first snapshot that holds a progenitor
+    first = None
+    for n in nums_all:
+        b = io.Snapshot(output_dir, n, units=units).part(io.PT_BH, ["ParticleIDs"], cache=False)
+        if b.get("count") and "ParticleIDs" in b and np.isin(np.asarray(b["ParticleIDs"]).astype(np.int64),
+                                                              list(lineage_ids)).any():
+            first = n
+            break
+    if first is None:
+        print("  [maps] BH journey skipped: BH %d and its progenitors are in no snapshot" % final_id)
+        return None
+    frames = [f for f in (_journey_frame_snap(output_dir, n, units, track, lineage_ids, c_ids)
+                          for n in journey_snapshots(output_dir, first)) if f is not None]
+    if not frames:
+        return None
+
+    H = JOURNEY_HALF_KPC
+    ext = (-H, H, -H, H)
+    imgs = []
+    for f in frames:
+        if f["stars"] is None:
+            imgs.append(None)
+            continue
+        rr, w, h = f["stars"]
+        imgs.append(project_adaptive(rr, w, h, H, npix, depth_kpc=H, plane=(0, 1), normal=2)[0] * 1e-6)
+    good = [im[im > 0] for im in imgs if im is not None and (im > 0).any()]
+    vmax = max(np.nanpercentile(g, 99.9) for g in good) if good else 1.0
+    norm = LogNorm(vmin=vmax * 1e-4, vmax=vmax)
+    cmap = plt.get_cmap("bone").copy()
+    cmap.set_bad("black")
+    cmap.set_under("black")
+
+    ncol = 3
+    nrow = int(np.ceil(len(frames) / ncol))
+    figh = 3.6 * nrow + 0.9
+    fig, ax = plt.subplots(nrow, ncol, figsize=(3.6 * ncol, figh), squeeze=False, facecolor="black",
+                           gridspec_kw=dict(wspace=0.02, hspace=0.02, left=0.01, right=0.99, bottom=0.01,
+                                            top=1.0 - 0.9 / figh))
+    bar = scale_bar_length(2.0 * H)
+    inside = lambda p: p is not None and abs(p[0]) <= H and abs(p[1]) <= H
+    dist = lambda p, q: (np.linalg.norm(np.asarray(p) - np.asarray(q)) if p is not None and q is not None else np.nan)
+    from matplotlib import patheffects
+    stroke = [patheffects.withStroke(linewidth=2.0, foreground="black")]
+    im = None
+    for i, a_ in enumerate(ax.flat):
+        a_.set_facecolor("black")
+        a_.set_xticks([])
+        a_.set_yticks([])
+        if i >= len(frames):
+            a_.axis("off")
+            continue
+        f = frames[i]
+        if imgs[i] is not None:
+            im = a_.imshow(np.where(imgs[i] > 0, imgs[i], np.nan), origin="lower", extent=ext, norm=norm, cmap=cmap)
+        a_.set_xlim(-H, H)
+        a_.set_ylim(-H, H)
+        draw_scale_bar(a_, bar, "kpc", ext)
+        o = f["others"]
+        if len(o):
+            m = (np.abs(o[:, 0]) <= H) & (np.abs(o[:, 1]) <= H) & (np.abs(o[:, 2]) <= H)
+            a_.scatter(o[m, 0], o[m, 1], marker="D", s=14, facecolor=PALETTE["yellow"], edgecolor="k", lw=0.4,
+                       zorder=5)
+        a_.annotate("A", (0, 0), xytext=(6, 5), textcoords="offset points", color="white", fontsize=9,
+                    fontweight="bold", path_effects=stroke)
+        a_.scatter([0], [0], marker="o", s=60, facecolor="none", edgecolor="white", lw=1.0, zorder=6)
+        off = []
+        if f["b"] is not None:
+            if inside(f["b"]):
+                a_.scatter([f["b"][0]], [f["b"][1]], marker="+", s=160, color=PALETTE["skyblue"], lw=1.6, zorder=6)
+                a_.annotate("B", f["b"][:2], xytext=(-10, 4), textcoords="offset points", color=PALETTE["skyblue"],
+                            fontsize=9, fontweight="bold", path_effects=stroke)
+            else:
+                off.append(("B (group central)", np.linalg.norm(f["b"]), PALETTE["skyblue"]))
+        if f["c"] is not None:
+            if inside(f["c"]):
+                a_.scatter([f["c"][0]], [f["c"][1]], marker="o", s=90, facecolor="none", edgecolor=PALETTE["orange"],
+                           lw=1.2, zorder=6)
+                a_.annotate("C", f["c"][:2], xytext=(6, -10), textcoords="offset points", color=PALETTE["orange"],
+                            fontsize=9, fontweight="bold", path_effects=stroke)
+            else:
+                off.append(("C", np.linalg.norm(f["c"]), PALETTE["orange"]))
+        if f["group"] is not None and not inside(f["group"]):
+            off.append(("group centre", np.linalg.norm(f["group"]), PALETTE["skyblue"]))
+        nb = f.get("n_bh_frame", 0)
+        head = "snap %d, z = %.2f, %d BH%s in frame" % (f["num"], f["z"], nb, "" if nb == 1 else "s")
+        if f["lineage"] is not None:
+            bid, bm, bp = f["lineage"]
+            if inside(bp):
+                a_.scatter([bp[0]], [bp[1]], marker="*", s=130, color="red", edgecolor="white", lw=0.6, zorder=7)
+            else:
+                off.append(("lineage BH", np.linalg.norm(bp), "red"))
+            head += "\nlineage BH %d: %.3g M$_\\odot$" % (bid, bm)
+            head += "\n%.2f kpc from A" % np.linalg.norm(bp)
+            if f["c"] is not None:
+                head += ", %.2f from C" % dist(bp, f["c"])
+            if f["group"] is not None:
+                head += ", %.2f from group centre" % dist(bp, f["group"])
+        else:
+            head += "\nno progenitor of BH %d yet" % final_id
+        a_.text(0.02, 0.98, head, transform=a_.transAxes, color="white", fontsize=6, va="top")
+        for j, (name, d, col) in enumerate(off):
+            a_.text(0.98, 0.03 + 0.05 * j, "%s: off panel, %.0f kpc" % (name, d), transform=a_.transAxes,
+                    color=col, fontsize=5.5, ha="right")
+    if im is not None:   # colour bar in the title strip, right
+        cax = fig.add_axes([0.76, 1.0 - 0.55 / figh, 0.22, 0.12 / figh])
+        cb = fig.colorbar(im, cax=cax, orientation="horizontal")
+        cb.set_label(r"$\Sigma_\star$ [M$_\odot$ pc$^{-2}$]", color="white", fontsize=7, labelpad=1)
+        cax.xaxis.set_label_position("top")
+        cax.tick_params(colors="white", labelsize=6, which="both")
+        cb.outline.set_edgecolor("white")
+    cnote = ("C = stars within %g kpc of BH %d at snap %d, found again by ID" % (JOURNEY_C_RADIUS_KPC, final_id,
+             nums_all[-1]) if c_ids is not None else "C not drawn (fewer than %d stars near the final BH)"
+             % JOURNEY_C_MIN_STARS)
+    fig.text(0.01, 1.0 - 0.08 / figh,
+             "%s  stellar surface density (x-y, depth = width), %g kpc wide, centred on galaxy A (%s)\n"
+             "red star = lineage BH (most massive progenitor of BH %d present; %d IDs in its tree); "
+             "diamonds = other BHs\n%s; B = central of A's FoF group"
+             % (title or "", 2 * H, frames[-1].get("a_from", "?"), final_id, len(lineage_ids), cnote),
+             fontsize=7, color="white", va="top", ha="left")
+    return savefig(fig, outpath, facecolor="black")
