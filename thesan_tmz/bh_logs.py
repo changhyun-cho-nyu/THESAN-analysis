@@ -658,7 +658,8 @@ def agn_cumulative_energy(hist, inj, units):
 # ---------------------------------------------------------------------------
 
 #: Matches both the MODE_SWITCH and the plain variant of the per-step summary
-#: printed at blackhole_bipolar_injection.cc:700 / :741.
+#: printed at the end of blackhole_bipolar_injection.cc.  The one-sided part is
+#: optional: older code did not print it.
 _BIPOLAR_RX = re.compile(
     r"BH_BIPOLAR_INJECTION:\s*injected thermal\s*=\s*(?P<thermal>[-+0-9.eEnaif]+),\s*"
     r"kinetic\s*=\s*(?P<kinetic>[-+0-9.eEnaif]+)\s*\(code units\);\s*"
@@ -666,6 +667,7 @@ _BIPOLAR_RX = re.compile(
     r"no-axis\s*=\s*(?P<no_axis>\d+),\s*"
     r"cold-disk fallback\s*=\s*(?P<cold_fallback>\d+),\s*"
     r"empty cone\s*=\s*(?P<empty_cone>\d+),\s*"
+    r"(?:one-sided\s*=\s*(?P<one_sided>\d+)\s*\(kinetic discarded\s+(?P<kin_discarded>[-+0-9.eEnaif]+)\),\s*)?"
     r"clipped cells\s*=\s*(?P<clipped>\d+);\s*"
     r"took\s*(?P<seconds>[-+0-9.eE]+)\s*sec"
 )
@@ -702,8 +704,10 @@ def scan_stdout(logfiles):
       * ``injection`` -- the BH_BIPOLAR_INJECTION counters printed by the cone
         pass (blackhole_bipolar_injection.cc:700/705): keys ``time``, ``sync``,
         ``thermal``, ``kinetic``, ``n_thermal``, ``n_kinetic``, ``no_axis``,
-        ``cold_fallback``, ``empty_cone``, ``clipped``, ``seconds``
-        (``n_thermal``/``n_kinetic`` NaN without MODE_SWITCH);
+        ``cold_fallback``, ``empty_cone``, ``one_sided``, ``kin_discarded``,
+        ``clipped``, ``seconds`` (``n_thermal``/``n_kinetic`` NaN without
+        MODE_SWITCH; ``one_sided``/``kin_discarded`` NaN for older code);
+        ``kinetic`` is what was injected, the discarded part is not in it;
       * ``ledger`` -- the LOCAL_INJECTION BH LEDGER lines: ``time``, ``sync`` and
         :data:`LEDGER_COLS`.
 
@@ -717,7 +721,8 @@ def scan_stdout(logfiles):
     holds energy but never deposits it looks, in every other output, like a
     quiet BH -- so what was and was not found is always printed.
     """
-    inj_keys = ["thermal", "kinetic", "n_thermal", "n_kinetic", "no_axis", "cold_fallback", "empty_cone", "clipped", "seconds"]
+    inj_keys = ["thermal", "kinetic", "n_thermal", "n_kinetic", "no_axis", "cold_fallback", "empty_cone",
+                "one_sided", "kin_discarded", "clipped", "seconds"]
     inj = {k: [] for k in ["time", "sync"] + inj_keys}
     led = {k: [] for k in ["time", "sync"] + LEDGER_COLS}
 

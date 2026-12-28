@@ -514,9 +514,9 @@ def build(root, nsnap=12, seed=42, scenario="local_both"):
                 nth, nk = (2, 0) if b > 2 else (0, 2)
                 f.write("BH_BIPOLAR_INJECTION: injected thermal = %g, kinetic = %g (code units); "
                         "mode split (thermal/kinetic) = %d/%d; no-axis = %d, cold-disk fallback = %d, "
-                        "empty cone = %d, clipped cells = %d; took %g sec\n"
+                        "empty cone = %d, one-sided = %d (kinetic discarded %g), clipped cells = %d; took %g sec\n"
                         % (th, kin, nth, nk, 1 if j % 97 == 0 else 0, 1 if j % 31 == 0 else 0,
-                           1 if j % 17 == 0 else 0, int(rng.integers(0, 5)), 0.001 + 0.002 * rng.random()))
+                           1 if j % 17 == 0 else 0, 1 if j % 51 == 0 else 0, 1e-5 if j % 51 == 0 else 0.0, int(rng.integers(0, 5)), 0.001 + 0.002 * rng.random()))
             if (logs["axis_only"] or logs["ledger"]) and j % 3 == 0:
                 # what a LOCAL_INJECTION_BLACK_HOLES step prints instead
                 if logs["axis_only"]:

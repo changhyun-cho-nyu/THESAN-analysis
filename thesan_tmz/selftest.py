@@ -164,6 +164,26 @@ def _run(workdir=None, keep=False, make_figures=True):
     c.check("stdout: times attached from Sync-Point", np.isfinite(inj["time"]).all())
     c.check("stdout: mode split parsed", np.isfinite(inj["n_thermal"]).all() and inj["n_thermal"].sum() > 0)
     c.check("stdout: counters parsed", inj["empty_cone"].sum() > 0 and inj["clipped"].sum() > 0)
+    c.check("stdout: one-sided cones and discarded energy parsed",
+            inj["one_sided"].sum() == 18 and abs(inj["kin_discarded"].sum() - 18e-5) < 1e-9)
+    # the three formats the code has printed: with and without MODE_SWITCH, and before the one-sided field
+    head = "BH_BIPOLAR_INJECTION: injected thermal = 0, kinetic = 115.437 (code units); "
+    tail = "clipped cells = 7; took 0.00709228 sec\n"
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "formats.out")
+        with open(p, "w") as f:
+            f.write("Sync-Point 1, Time: 0.5, Redshift: 1, Systemstep: 1e-4, Dloga: 1e-4\n")
+            f.write(head + "mode split (thermal/kinetic) = 0/5; no-axis = 0, cold-disk fallback = 1, empty cone = 1, "
+                    "one-sided = 1 (kinetic discarded 60.8201), " + tail)
+            f.write(head + "no-axis = 0, cold-disk fallback = 1, empty cone = 1, "
+                    "one-sided = 2 (kinetic discarded 1e-05), " + tail)
+            f.write(head + "mode split (thermal/kinetic) = 0/5; no-axis = 0, cold-disk fallback = 1, empty cone = 1, " + tail)
+        fm = bh_logs.parse_bipolar_stdout(p)
+    c.check("stdout: all three counter formats parsed",
+            fm["time"].size == 3 and (fm["clipped"] == 7).all() and (fm["kinetic"] == 115.437).all())
+    c.check("stdout: one-sided field, NaN where not printed",
+            fm["one_sided"][:2].tolist() == [1, 2] and fm["kin_discarded"][:2].tolist() == [60.8201, 1e-05]
+            and np.isnan(fm["one_sided"][2]) and np.isnan(fm["kin_discarded"][2]))
 
     sfr = bh_logs.read_sfr_txt(out)
     c.check("sfr.txt read", sfr["time"].size == 900)
@@ -355,6 +375,7 @@ def _run(workdir=None, keep=False, make_figures=True):
     _check_slr_mesh(c)
     _check_lowres(c, s_, tmp)
     _check_eddington_cap(c, s_.units)
+    _check_mdot_from_growth(c, s_.units)
     _check_maps(c, s_)
     _check_uv(c, s_)
     _check_kinematics(c, s_)
@@ -362,6 +383,7 @@ def _run(workdir=None, keep=False, make_figures=True):
     _check_overview_no_bh(c, hist, hist["_units"], tmp)
     _check_contamination(c, s_, tmp)
     _check_smhm_extrapolation(c, hist, s_, tmp)
+    _check_most_massive_bh(c)
     _check_dust(c, s_)
     _check_coretrack(c, tmp)
     _check_density(c, tmp)
@@ -598,6 +620,65 @@ def _check_eddington_cap(c, units):
     c.check("mode-switch check: lambda >= 2 never happens with the cap, does without it",
             "predicted thermal fraction    : 0.000" in r_cap and "predicted thermal fraction    : 0.000" not in r_free
             and "no Eddington cap" in r_free)
+
+
+def _check_mdot_from_growth(c, units):
+    """The rate rebuilt from BH_Mass in BH_NO_EDDINGTON_LIMIT builds."""
+    from . import bh_population as bp
+    from . import diagnostics as dg
+
+    print("\n[rate from the BH mass growth]")
+    rng = np.random.default_rng(5)
+    n = 6000
+    time = np.linspace(0.080, 0.085, n)
+    dt = np.append(np.diff(units.age_gyr(time) * 1e9), 0.0)
+
+    def mock(eps_var, cap=0.05, merger=False):
+        """Rates with bursts, a constant ceiling, and masses printed with 6 figures."""
+        raw = 10 ** (rng.normal(-3.0, 0.3, n))
+        burst = (np.arange(n) // 200) % 5 == 2
+        raw[burst] *= 10 ** rng.uniform(1.0, 4.0, burst.sum())
+        used = np.minimum(raw, cap)
+        m, mm = 1e6, np.zeros(n)
+        for k in range(n):
+            mm[k] = m
+            eps = 0.1
+            if eps_var:
+                eps = float(bp.variable_radiative_efficiency(used[k], units.eddington_rate_msun_per_yr(m), 0.1))
+            m += (1 - eps) * used[k] * dt[k]
+            if merger and k == n // 2:
+                m += 5e5
+        pr = np.vectorize(lambda v: float("%g" % v))
+        det = {"time": pr(time), "id": np.full(n, 7), "bh_mass": pr(mm / units.mass_to_msun),
+               "mdot": pr(raw / units.mdot_to_msun_per_yr)}
+        return det, raw, used
+
+    prm = {"BlackHoleRadiativeEfficiency": 0.1}
+    cfg = {"BH_NO_EDDINGTON_LIMIT": 1}
+    none = {"time": np.zeros(0)}
+    for lab, ev, extra in (("fixed efficiency", False, {}), ("variable efficiency", True, {"BH_VARIABLE_RADIATIVE_EFFICIENCY": 1})):
+        det, raw, used = mock(ev)
+        g = bp.mdot_from_growth(det, none, units, prm, {"config": dict(cfg, **extra)})
+        ratio = np.sum(g * dt) / np.sum(used * dt)
+        capped = raw > 1.5 * 0.05
+        c.check("growth rate, %s: total accreted mass within 3 %% (logged rate: %.0fx too much)"
+                % (lab, np.sum(raw * dt) / np.sum(used * dt)), abs(ratio - 1) < 0.03, "ratio %.4f" % ratio)
+        c.check("growth rate, %s: capped rows at the ceiling, others keep the logged rate" % lab,
+                abs(np.median(g[capped]) / 0.05 - 1) < 0.05 and np.median(np.abs(g[~capped] / raw[~capped] - 1)) < 0.01,
+                "capped median %.4f" % np.median(g[capped]))
+        c.check("growth rate, %s: never above the logged rate" % lab, bool(np.all(g <= raw * (1 + 1e-5))))
+    det, raw, used = mock(False, merger=True)
+    mer = {"time": np.array([det["time"][n // 2]]), "id_survivor": np.array([7]), "id_swallowed": np.array([8]),
+           "mass_swallowed": np.array([5e5 / units.mass_to_msun])}
+    g = bp.mdot_from_growth(det, mer, units, prm, {"config": cfg})
+    c.check("growth rate: mass from a merger is not counted as accretion", abs(np.sum(g * dt) / np.sum(used * dt) - 1) < 0.03)
+    c.check("growth rate: only for BH_NO_EDDINGTON_LIMIT, not with early-growth boosts or flux accretion",
+            bp.mdot_from_growth(det, none, units, prm, {"config": {}}) is None
+            and all(bp.mdot_from_growth(det, none, units, prm, {"config": dict(cfg, **{o: 1})}) is None
+                    for o in ("PROMOTE_UNRESOLVED_SEEDS_TO_BLACK_HOLES", "BH_FLUX_ACCRETION", "BH_EXACT_INTEGRATION")))
+    m = det["bh_mass"] * units.mass_to_msun
+    r, on, note = dg._enforced_mdot(raw, m, units, prm, {"config": cfg}, grown=g)
+    c.check("growth rate: figures take it as the actual rate and say so", on and r is g and "growth" in note)
 
 
 def _check_uv(c, snap):
@@ -1103,6 +1184,37 @@ def _check_smhm_extrapolation(c, hist, snap, tmp):
         scaling.savefig = orig
     med_ln = [ln for k, ln in lines_.items() if k.startswith("median")]
     c.check("fig 05 SMHM: the median line is drawn through a population of 200 centrals", len(med_ln) == 1)
+
+
+def _check_most_massive_bh(c):
+    """Fig 05 M_BH population: the largest single BH of a subhalo, not the sum SubhaloBHMass."""
+    from types import SimpleNamespace
+
+    from . import scaling
+
+    print("\n[most massive BH per subhalo]")
+    mass = np.array([1.0, 5.0, 2.0, 4.0, 3.0])               # subhalo 0: three BHs; 1: none; 2: two BHs
+    ot = np.zeros((3, 6), dtype=np.int64)
+    ot[:, 5] = [0, 3, 3]
+    lt = _lentype({5: 3}, {}, {5: 2})
+
+    def run(m, total=(8.0, 0.0, 7.0), **drop):
+        snap = SimpleNamespace(units=SimpleNamespace(mass_to_msun=10.0),
+                               part=lambda t, f: {"count": m.size, "BH_Mass": m} if m.size else {"count": 0})
+        subs = {"lentype": lt, "offsettype": ot, "bhmass": np.array(total)}
+        return scaling.most_massive_bh(snap, _FakeCat(subs={k: v for k, v in subs.items() if k not in drop}))
+
+    out, note = run(mass)
+    c.check("largest BH of each subhalo (not the sum), NaN without BHs",
+            np.array_equal(out, [50.0, np.nan, 40.0], equal_nan=True) and note == "", "%s %s" % (out, note))
+    out, note = run(mass, total=(8.0, 0.0, 9.0))
+    c.check("a subhalo whose BH slice does not add up to SubhaloBHMass is left out, with a note",
+            np.array_equal(out, [50.0, np.nan, np.nan], equal_nan=True) and "1 of 2" in note, "%s %s" % (out, note))
+    c.check("no maximum, with the reason: wrong order / no BHs / no offsets",
+            all(r[0] is None and r[1] for r in (run(mass, total=(1.0, 0.0, 1.0)), run(np.zeros(0)), run(mass, offsettype=1))))
+    c.check("the legend says SUM when only SubhaloBHMass is available",
+            "SUM" in scaling._population_mbh({"mbh": mass})[1]
+            and scaling._population_mbh({"mbh": mass, "mbh_max": mass})[1].startswith("most massive"))
 
 
 def _check_contamination(c, snap_ref, tmp):

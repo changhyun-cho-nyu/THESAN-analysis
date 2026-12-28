@@ -249,12 +249,16 @@ def plot_tracks(details, mergers, units, outpath, params=None, max_bhs=20, nbins
 
     fields = ["bh_mass", "mdot", "mdot_used", "rho"]
     capped = False
+    grown = "mdot_grown" in details
+    faint = "logged, pre-cap" if grown else "pre-cap demand"
+    actual = "actual (from growth)" if grown else "actual (capped)"
     fig, ax = plt.subplots(2, 2, figsize=(11.0, 7.6), sharex=True)
     ax = ax.ravel()
     for k, i in enumerate(shown):
         s = bh_logs.select_bh(details, i)
         raw_msun = s["mdot"] * units.mdot_to_msun_per_yr
-        used, capped, cap_note = _enforced_mdot(raw_msun, s["bh_mass"] * units.mass_to_msun, units, params, summary)
+        used, capped, cap_note = _enforced_mdot(raw_msun, s["bh_mass"] * units.mass_to_msun, units, params, summary,
+                                                grown=s.get("mdot_grown"))
         s["mdot_used"] = used / units.mdot_to_msun_per_yr
         b = bh_logs.bin_details_by_time(s, bins, fields=fields)
         ok = b["count"] > 0
@@ -278,10 +282,10 @@ def plot_tracks(details, mergers, units, outpath, params=None, max_bhs=20, nbins
             for a in ax:
                 a.axvline(tm, color=PALETTE["grey"], lw=0.6, alpha=0.6)
     for a, lab, yl in ((ax[0], "(a) BH mass", r"$M_{\rm BH}$ [M$_\odot$]"),
-                       (ax[1], "(b) accretion rate" + ("\nsolid: actual (capped); faint: pre-cap demand" if capped
+                       (ax[1], "(b) accretion rate" + ("\nsolid: %s; faint: %s" % (actual, faint) if capped
                                                        else "\n(no Eddington cap in this build)"),
                         r"$\dot M$ [M$_\odot$ yr$^{-1}$]"),
-                       (ax[2], r"(c) Eddington ratio" + ("\nsolid: actual; faint: pre-cap demand" if capped else ""),
+                       (ax[2], r"(c) Eddington ratio" + ("\nsolid: actual; faint: %s" % faint if capped else ""),
                         r"$\lambda_{\rm Edd}$"),
                        (ax[3], "(d) gas density at the BH", r"$n_{\rm H}$ [cm$^{-3}$]")):
         a.set_yscale("log")
@@ -389,7 +393,7 @@ def plot_merger_history(details, mergers, units, outpath, final_id=None, params=
                 n_nofields += 1
         if phase.any():
             raw = np.where(phase, raw * eg["acc_boost"], raw)          # blackhole_mdot.cc:117
-        used, capped, _ = _enforced_mdot(raw, m, units, params, summary)
+        used, capped, _ = _enforced_mdot(raw, m, units, params, summary, grown=s.get("mdot_grown"))
         if phase.any():
             n_phase_rows += int(phase.sum())
             if not no_edd and units.eddington_efficiency is not None:   # boosted cap, l. 216-217
@@ -439,10 +443,12 @@ def plot_merger_history(details, mergers, units, outpath, final_id=None, params=
         ax[0].plot(xm, ym, "*", color=col, ms=7, mec="k", mew=0.3, zorder=4)
 
     ax[2].axhline(1.0, color="k", ls="--", lw=0.8)
-    edd_factor = float(params.get("BlackHoleEddingtonFactor", 1.0)) if (capped and params) else None
+    edd_factor = float(params.get("BlackHoleEddingtonFactor", 1.0)) if (capped and params and "mdot_grown" not in details) else None
     if edd_factor is not None and edd_factor != 1.0:
         ax[2].axhline(edd_factor, color=PALETTE["vermillion"], ls="--", lw=0.8)
     rate_note = "solid: actual (capped); faint: pre-cap demand" if capped else "no Eddington cap applied: raw rates"
+    if capped and "mdot_grown" in details:
+        rate_note = "solid: actual (from the mass growth); faint: logged, pre-cap"
     if units.eddington_efficiency is None:
         rate_note = "Eddington efficiency unknown: raw rates, no cap, no $\\lambda_{\\rm Edd}$"
     eps_note = ("%g" % eps) if eps is not None else "unknown (no BlackHoleRadiativeEfficiency): not drawn"
@@ -568,6 +574,110 @@ def variable_radiative_efficiency(mdot, mdot_edd, eps0):
         eps = np.where(x < 0.01, eps0 * 200.0 * x / (1.0 + 100.0 * x),
                        np.where(x <= 1.0, eps0, eps0 * (1.0 + np.log(np.maximum(x, 1.0))) / np.maximum(x, 1.0)))
     return np.where((mdot > 0) & (mdot_edd > 0), eps, eps0)
+
+
+def mdot_from_growth(details, mergers, units, params=None, summary=None):
+    """The rate each BH really accreted at [Msun/yr, one per details row], for
+    builds with BH_NO_EDDINGTON_LIMIT; None for other builds or without the
+    parameters.
+
+    There the code caps the logged rate at the free-fall supply of the kernel
+    gas (``blackhole_freefall_limit``), which the log does not hold.  But the
+    log holds BH_Mass, which grows by (1 - eps) times the capped rate.  So the
+    rows of each BH are cut into short blocks, and in each block the rate is
+    limited by the one ceiling that reproduces the mass gained; rows below the
+    ceiling keep the logged rate.  A block is just long enough that the printed
+    digits (%g: 6 figures) of mass and time do not matter.  Mass gained in
+    mergers is taken out first.
+
+    Not for builds where the rate in use can exceed the logged one or is not
+    built from it: PROMOTE_UNRESOLVED_SEEDS_TO_BLACK_HOLES (early-growth
+    boost), BH_FLUX_ACCRETION, BH_EXACT_INTEGRATION."""
+    cfg = (summary or {}).get("config") or {}
+    if not io.has_option(cfg, "BH_NO_EDDINGTON_LIMIT") or not params or details["time"].size == 0:
+        return None
+    if any(io.has_option(cfg, o) for o in ("PROMOTE_UNRESOLVED_SEEDS_TO_BLACK_HOLES", "BH_FLUX_ACCRETION",
+                                           "BH_EXACT_INTEGRATION")):
+        return None
+    eps0 = float(params.get("BlackHoleRadiativeEfficiency", np.nan))
+    if not np.isfinite(eps0):
+        return None
+    var_eps = io.has_option(cfg, "BH_VARIABLE_RADIATIVE_EFFICIENCY") and units.eddington_efficiency is not None
+    other = 1.0 - float(params.get("BHBipolarEfficiency", 0.0)) if io.has_option(cfg, "BH_BIPOLAR_FEEDBACK") else 1.0
+
+    ids = np.asarray(details["id"]).astype(np.int64)
+    mass = np.asarray(details["bh_mass"], dtype=np.float64)
+    time = np.asarray(details["time"], dtype=np.float64)
+    raw_all = np.asarray(details["mdot"], dtype=np.float64) * units.mdot_to_msun_per_yr
+    out = raw_all.copy()
+    order = np.lexsort((time, ids))
+    cut = np.flatnonzero(np.diff(ids[order])) + 1
+    rows = {int(ids[r[0]]): r for r in np.split(order, cut)}
+    merged = {}
+    if mergers is not None and np.size(mergers.get("time", [])):
+        for tm, sv, sw, msw in zip(mergers["time"], mergers["id_survivor"], mergers["id_swallowed"], mergers["mass_swallowed"]):
+            sw = int(sw)
+            merged.setdefault(int(sv), {})[sw] = (tm, mass[rows[sw][-1]] if sw in rows else msw)
+
+    def digit(v):                                     # size of the last printed figure (%g)
+        return 10.0 ** (np.floor(np.log10(np.maximum(v, 1e-300))) - 5)
+
+    for i, r in rows.items():
+        if r.size < 3:
+            continue
+        ut, first, cnt = np.unique(time[r], return_index=True, return_counts=True)
+        if ut.size < 2:
+            continue
+        age = units.age_gyr(ut) * 1e9
+        # the code applies a rate over the step that has just ended; rows printed
+        # with the same time share the step from the printed time before
+        dt = np.repeat(np.append(0.0, np.diff(age)) / cnt, cnt)
+        m = np.maximum.accumulate(mass[r])
+        gain = np.append(np.diff(m), 0.0)
+        for tm, msw in merged.get(i, {}).values():    # the swallowed mass sits in the largest step near the merger
+            k = int(np.searchsorted(time[r], tm))
+            a, b = max(0, k - 3), min(gain.size, k + 3)
+            if b > a:
+                j = a + int(np.argmax(gain[a:b]))
+                gain[j] = max(gain[j] - msw, 0.0)
+        raw, gain = raw_all[r], gain * units.mass_to_msun
+        res_m, res_t = digit(m) * units.mass_to_msun, digit(ut)
+        res_t = np.repeat(res_t, cnt)
+        want = np.concatenate([[0.0], np.cumsum((1.0 - eps0) * other * raw * dt)])
+        got = np.concatenate([[0.0], np.cumsum(gain)])
+        n, s, blocks = r.size, 0, []
+        while s < n:
+            e = max(int(np.searchsorted(want, want[s] + 50.0 * res_m[s])),
+                    int(np.searchsorted(time[r], time[r][s] + 20.0 * res_t[s])), s + 1)
+            if e >= n:
+                e = n
+            blocks.append([s, e])
+            s = e
+        if len(blocks) > 1 and want[n] - want[blocks[-1][0]] < 50.0 * res_m[-1]:   # too little growth to measure
+            blocks[-2][1] = n
+            blocks.pop()
+        keep = np.full(n, (1.0 - eps0) * other)
+        used = raw.copy()
+        for _ in range(4 if var_eps else 1):
+            if var_eps:
+                edd = units.eddington_rate_msun_per_yr(np.maximum(m * units.mass_to_msun, 1e-30))
+                keep = (1.0 - variable_radiative_efficiency(used, edd, eps0)) * other
+            for s, e in blocks:
+                w = keep[s:e] * dt[s:e]
+                dm = got[e] - got[s]
+                if dm >= 0.95 * float(np.sum(w * raw[s:e])):       # not capped, within the printed digits
+                    used[s:e] = raw[s:e]
+                    continue
+                o = np.argsort(raw[s:e])
+                ro, wo = raw[s:e][o], w[o]
+                below = np.concatenate([[0.0], np.cumsum(wo * ro)[:-1]])
+                wleft = np.cumsum(wo[::-1])[::-1]
+                full = below + wleft * ro                          # growth if the ceiling were at each row's rate
+                j = min(int(np.searchsorted(full, dm)), ro.size - 1)
+                c = (dm - below[j]) / wleft[j] if wleft[j] > 0 else ro[j]
+                used[s:e] = np.minimum(raw[s:e], max(c, 0.0))
+        out[r] = used
+    return out
 
 
 def _runs(x, mask):

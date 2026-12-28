@@ -30,6 +30,38 @@ from .plotstyle import PALETTE, label_panel, plt, running_percentiles, savefig, 
 # Extracting a population from the Subfind catalogue
 # ---------------------------------------------------------------------------
 
+def most_massive_bh(snap, cat):
+    """``(M_BH, note)``: BH_Mass [Msun] of the most massive single BH of every subhalo, NaN where it has none.
+
+    ``SubhaloBHMass`` is the *sum* over a subhalo's BHs, which is far above any
+    single BH when a galaxy holds many (stellar-remnant seeds).  The BHs are
+    the subhalo's slice of PartType5 (``SubhaloOffsetType`` / ``SubhaloLenType``);
+    a slice whose sum does not match ``SubhaloBHMass`` to 1 % does not hold this
+    subhalo's BHs, and that subhalo is NaN.  ``(None, reason)`` if the maximum
+    cannot be found at all.
+    """
+    lt, ot, total = cat.s("lentype"), cat.s("offsettype"), cat.s("bhmass")
+    if lt is None or ot is None or total is None:
+        return None, "catalogue has no SubhaloLenType, SubhaloOffsetType or SubhaloBHMass"
+    bh = snap.part(io.PT_BH, ["BH_Mass"])
+    if not bh.get("count") or "BH_Mass" not in bh:
+        return None, "no BH_Mass in the snapshot"
+    mass = np.asarray(bh["BH_Mass"], dtype=np.float64)
+    lt, ot = np.asarray(lt, dtype=np.int64)[:, io.PT_BH], np.asarray(ot, dtype=np.int64)[:, io.PT_BH]
+    total = np.asarray(total, dtype=np.float64)
+    out = np.full(lt.size, np.nan)
+    with_bh = np.nonzero(lt > 0)[0]
+    for i in with_bh:
+        m = mass[ot[i]:ot[i] + lt[i]]
+        if m.size == lt[i] and abs(m.sum() - total[i]) <= 0.01 * total[i]:
+            out[i] = m.max()
+    bad = int(np.isnan(out[with_bh]).sum())
+    if with_bh.size and bad == with_bh.size:
+        return None, "the snapshot's BHs are not in subhalo order"
+    return out * snap.units.mass_to_msun, ("%d of %d subhaloes with BHs left out: BH slice does not match SubhaloBHMass"
+                                           % (bad, with_bh.size) if bad else "")
+
+
 def population_from_catalog(snap, min_star_particles=10, use_inrad=True, centrals_only=False,
                             min_highres=None, cat=None):
     """Physical-unit table of *individual galaxies* from one snapshot.
@@ -79,7 +111,21 @@ def population_from_catalog(snap, min_star_particles=10, use_inrad=True, central
         pop["target_index"] = cat.target_index()
     except Exception:
         pop["target_index"] = None
+    # one BH per galaxy for the M_BH relations; pop["mbh"] is the sum of all its BHs
+    mmax, note = most_massive_bh(snap, cat)
+    if mmax is not None:
+        pop["mbh_max"] = mmax[pop["subhalo_index"]]
+    if note:
+        print("  [scaling] most massive BH per subhalo: %s" % note)
     return pop
+
+
+def _population_mbh(pop):
+    """``(M_BH, legend text)`` for the population points: the most massive BH of
+    each subhalo, or the summed mass, named as such, when that is not available."""
+    if "mbh_max" in pop:
+        return pop["mbh_max"], "most massive BH of each subhalo"
+    return pop["mbh"], "SUM of all BHs of each subhalo"
 
 
 # ---------------------------------------------------------------------------
@@ -255,9 +301,10 @@ def plot_mbh_mstar(hist, units, outpath, pop=None, title=None):
     label_panel(ax[0], "(a) evolutionary track", loc="lower right")
 
     if pop is not None and pop["count"]:
-        m = pop["mbh"] > 0
+        mbh, what = _population_mbh(pop)
+        m = mbh > 0
         if m.any():
-            ax[1].scatter(pop["mstar"][m], pop["mbh"][m], s=16, color=PALETTE["black"], alpha=0.7, label=r"subhaloes, $z=%.2f$" % pop["z"])
+            ax[1].scatter(pop["mstar"][m], mbh[m], s=16, color=PALETTE["black"], alpha=0.7, label=r"%s, $z=%.2f$" % (what, pop["z"]))
     ax[1].legend(loc="upper left", fontsize=6.5)
     label_panel(ax[1], "(b) population at the final snapshot", loc="lower right")
 
@@ -286,9 +333,10 @@ def plot_mbh_sigma(hist, units, outpath, pop=None, title=None):
     fig.colorbar(sc, ax=ax, label="redshift")
 
     if pop is not None and pop["count"]:
-        m = (pop["mbh"] > 0) & np.isfinite(pop["sigma"])
+        mbh, what = _population_mbh(pop)
+        m = (mbh > 0) & np.isfinite(pop["sigma"])
         if m.any():
-            ax.scatter(pop["sigma"][m], pop["mbh"][m], s=14, color=PALETTE["grey"], alpha=0.6, label="subhaloes (final)")
+            ax.scatter(pop["sigma"][m], mbh[m], s=14, color=PALETTE["grey"], alpha=0.6, label="%s (final)" % what)
 
     ax.set_xscale("log")
     ax.set_yscale("log")

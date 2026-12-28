@@ -298,7 +298,10 @@ def plot_injection_counters(inj, units, outpath, params=None, title=None):
         ("empty_cone", "empty cone", PALETTE["vermillion"]),
         ("no_axis", "no axis", PALETTE["purple"]),
         ("cold_fallback", "cold-disk fallback", PALETTE["orange"]),
+        ("one_sided", "one-sided cone", PALETTE["blue"]),
     ):
+        if not np.isfinite(inj[k]).any():       # not printed by this version of the code
+            continue
         y = np.nan_to_num(inj[k])
         a.plot(t, np.cumsum(y) / np.arange(1, n + 1), color=col, label="%s (cum. mean)" % lab)
     a.set_ylabel("counts per step (running mean)")
@@ -309,7 +312,8 @@ def plot_injection_counters(inj, units, outpath, params=None, title=None):
     # (e) histogram of per-step counters
     a = ax[1, 1]
     labels, values = [], []
-    for k, lab in (("empty_cone", "empty cone"), ("no_axis", "no axis"), ("cold_fallback", "cold fallback"), ("clipped", "clipped cells")):
+    for k, lab in (("empty_cone", "empty cone"), ("no_axis", "no axis"), ("cold_fallback", "cold fallback"),
+                   ("one_sided", "one-sided cone"), ("clipped", "clipped cells")):
         labels.append(lab)
         values.append(float(np.nansum(inj[k])))
     steps_with_injection = int(np.sum((np.nan_to_num(inj["thermal"]) + np.nan_to_num(inj["kinetic"])) > 0))
@@ -317,7 +321,8 @@ def plot_injection_counters(inj, units, outpath, params=None, title=None):
     values.append(float(steps_with_injection))
     labels.append("total steps")
     values.append(float(n))
-    a.barh(range(len(values)), values, color=[PALETTE["vermillion"], PALETTE["purple"], PALETTE["orange"], PALETTE["skyblue"], PALETTE["green"], PALETTE["grey"]])
+    a.barh(range(len(values)), values, color=[PALETTE["vermillion"], PALETTE["purple"], PALETTE["orange"], PALETTE["blue"],
+                                                    PALETTE["skyblue"], PALETTE["green"], PALETTE["grey"]])
     a.set_yticks(range(len(values)))
     a.set_yticklabels(labels, fontsize=8)
     a.set_xscale("symlog")
@@ -369,6 +374,11 @@ def injection_report(inj, logs=None, units=None):
     for k, lab in (("no_axis", "no-axis events"), ("cold_fallback", "cold-disk fallbacks"), ("empty_cone", "empty-cone events"), ("clipped", "clipped cells")):
         v = np.nan_to_num(inj[k])
         lines.append("  %-29s: %d total, %.3f per step" % (lab, v.sum(), v.mean()))
+    if np.isfinite(inj["one_sided"]).any():
+        v, lost = np.nan_to_num(inj["one_sided"]), np.nan_to_num(inj["kin_discarded"]).sum()
+        lines.append("  %-29s: %d total, %.3f per step" % ("one-sided cones", v.sum(), v.mean()))
+        lines.append("  kinetic energy discarded there: %.6g (code units), %.1f%% of injected + discarded"
+                     % (lost, 100 * lost / max(kin.sum() + lost, 1e-300)))
     if np.isfinite(inj.get("n_thermal", np.array([np.nan]))).any():
         nt, nk = np.nansum(inj["n_thermal"]), np.nansum(inj["n_kinetic"])
         tot = nt + nk
@@ -473,7 +483,7 @@ def plot_axis_stability(bipolar, units, outpath, bh_id=None, title=None):
 # ---------------------------------------------------------------------------
 
 
-def _enforced_mdot(mdot_raw, mbh, units, params=None, summary=None):
+def _enforced_mdot(mdot_raw, mbh, units, params=None, summary=None, grown=None):
     """The accretion rate the simulation actually used, rebuilt from the
     pre-cap ``blackhole_details`` rate.
 
@@ -482,15 +492,19 @@ def _enforced_mdot(mdot_raw, mbh, units, params=None, summary=None):
     clip too.  With ``BH_NO_EDDINGTON_LIMIT`` there is no Eddington cap: the
     code applies the kernel gas's free-fall supply rate instead
     (``blackhole_freefall_limit``), which needs the gas around the BH and is
-    not in the log -- so the raw rate is returned and ``note`` says so.
+    not in the log.  ``grown`` is then the rate that reproduces the BH's mass
+    growth (:func:`bh_population.mdot_from_growth`), and is returned; without it
+    the raw rate is returned and ``note`` says so.
 
     Without a known Eddington efficiency (``units.eddington_efficiency`` None)
     there is no rate to cap at: the raw rate is returned and ``note`` says so.
 
-    Returns ``(mdot, eddington_capped, note)`` in Msun/yr.
+    Returns ``(mdot, capped, note)`` in Msun/yr.
     """
     cfg = (summary or {}).get("config") or {}
     if io.has_option(cfg, "BH_NO_EDDINGTON_LIMIT"):
+        if grown is not None:
+            return grown, True, "no Eddington cap; rate after the free-fall cap, from the growth of BH_Mass"
         return mdot_raw, False, ("no Eddington cap in this build (BH_NO_EDDINGTON_LIMIT): raw rates; "
                                  "the free-fall cap the code applies instead cannot be rebuilt from the log")
     if units.eddington_efficiency is None:   # no BlackHoleRadiativeEfficiency: no Eddington rate to cap at
@@ -521,8 +535,8 @@ def plot_accretion_internals(details, units, outpath, params=None, summary=None,
     which is what the simulation actually enforced, and uses the clipped
     value for lambda_Edd (panels b, e) so the mode-switch fraction quoted in
     panel (b) is not inflated by the un-clipped tail.  A build with
-    ``BH_NO_EDDINGTON_LIMIT`` has no such cap, so there the raw rate is used
-    and the figure says so (:func:`_enforced_mdot`).  This clip still cannot
+    ``BH_NO_EDDINGTON_LIMIT`` has no such cap; there the rate comes from the
+    growth of BH_Mass (:func:`_enforced_mdot`).  This clip still cannot
     reproduce BH_EXACT_INTEGRATION's sub-step averaging exactly -- see the
     caveat printed on the figure when that flag is set, and
     :func:`check_mode_switch`.
@@ -532,11 +546,12 @@ def plot_accretion_internals(details, units, outpath, params=None, summary=None,
         return None
 
     layout = details.get("_layout", "default")
+    grown = details.get("mdot_grown")
     t = units.age_gyr(details["time"])
     mdot_raw = details["mdot"] * units.mdot_to_msun_per_yr
     mbh = details["bh_mass"] * units.mass_to_msun
     edd = units.eddington_rate_msun_per_yr(np.maximum(mbh, 1e-30))  # the run's own efficiency
-    mdot, capped, cap_note = _enforced_mdot(mdot_raw, mbh, units, params, summary)
+    mdot, capped, cap_note = _enforced_mdot(mdot_raw, mbh, units, params, summary, grown=grown)
     with np.errstate(divide="ignore", invalid="ignore"):
         lam = np.where(edd > 0, mdot / edd, np.nan)
     caveats = (summary or {}).get("mdot_caveats") or []
@@ -550,7 +565,8 @@ def plot_accretion_internals(details, units, outpath, params=None, summary=None,
     a = ax[0, 0]
     if capped:
         a.plot(t, np.where(mdot_raw > 0, mdot_raw, np.nan), ".", ms=1.0, color=PALETTE["grey"], alpha=0.15, label="raw (pre-cap) estimate")
-        a.plot(t, np.where(mdot > 0, mdot, np.nan), ".", ms=1.5, color=C["bh"], alpha=0.5, label="Eddington-capped")
+        a.plot(t, np.where(mdot > 0, mdot, np.nan), ".", ms=1.5, color=C["bh"], alpha=0.5,
+               label="actual (from the mass growth)" if grown is not None else "Eddington-capped")
     else:
         a.plot(t, np.where(mdot > 0, mdot, np.nan), ".", ms=1.5, color=C["bh"], alpha=0.5, label="logged rate (no Eddington cap)")
         a.text(0.02, 0.10, cap_note.replace("; ", ";\n", 1), transform=a.transAxes, fontsize=5.5, color=PALETTE["vermillion"])
@@ -584,12 +600,12 @@ def plot_accretion_internals(details, units, outpath, params=None, summary=None,
             a.hist(_clip(lam_raw[graw]), bins=edges, histtype="stepfilled", color=PALETTE["orange"], alpha=0.35,
                    label="demand (pre-cap)")
             a.hist(_clip(lam[good]), bins=edges, histtype="stepfilled", color=PALETTE["purple"], alpha=0.7,
-                   label="actual (capped)")
+                   label="actual (from growth)" if grown is not None else "actual (capped)")
             both = good & graw
             hit = float(np.mean(mdot[both] < mdot_raw[both] * (1 - 1e-9))) if both.any() else 0.0
             a.text(0.03, 0.62, "%.1f%% of rows hit the cap" % (100 * hit), transform=a.transAxes, fontsize=7)
             edd_factor = float(params.get("BlackHoleEddingtonFactor", 1.0)) if params else 1.0
-            if edd_factor != 1.0:
+            if edd_factor != 1.0 and grown is None:
                 a.axvline(np.log10(edd_factor), color=PALETTE["vermillion"], ls=":", lw=1.0,
                           label=r"cap ($%g\times$ Edd)" % edd_factor)
         else:
@@ -952,7 +968,7 @@ def check_mode_switch(details, inj, units, params, summary=None):
     mbh = details["bh_mass"] * units.mass_to_msun
     mdot_raw = details["mdot"] * units.mdot_to_msun_per_yr
     edd = units.eddington_rate_msun_per_yr(np.maximum(mbh, 1e-30))  # the run's own efficiency
-    mdot, capped, cap_note = _enforced_mdot(mdot_raw, mbh, units, params, summary)
+    mdot, capped, cap_note = _enforced_mdot(mdot_raw, mbh, units, params, summary, grown=details.get("mdot_grown"))
     with np.errstate(divide="ignore", invalid="ignore"):
         lam = np.where(edd > 0, mdot / edd, np.nan)
 

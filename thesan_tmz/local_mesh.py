@@ -86,18 +86,19 @@ def voronoi_cell(others, scale):
     """Voronoi cell of a point at the origin among ``others`` (positions relative
     to it), from the half-spaces n_j.x <= |d_j|/2.  Returns faces as dicts with
     ``nb`` (index into ``others``), ``verts``, ``area``, ``centroid``, ``omega``."""
-    from scipy.optimize import linprog
     from scipy.spatial import HalfspaceIntersection
 
     dist = np.linalg.norm(others, axis=1)
     idx = np.where(dist > 0)[0]
+    if idx.size < 4:
+        raise RuntimeError("too few neighbours for a closed cell")
     nrm = others[idx] / dist[idx, None]
     b = 0.5 * dist[idx]
-    res = linprog(c=[0, 0, 0, -1], A_ub=np.hstack([nrm, np.ones((len(nrm), 1))]), b_ub=b,
-                  bounds=[(None, None)] * 3 + [(0, None)])
-    if not res.success or res.x[3] <= 0:
-        raise RuntimeError("no interior point")
-    hsi = HalfspaceIntersection(np.hstack([nrm, -b[:, None]]), res.x[:3])
+    # The generating point (the origin) is always strictly inside its own cell: every
+    # half-space n_j.x <= |d_j|/2 holds at x = 0 with margin |d_j|/2 > 0.  So the origin
+    # is a valid interior point and no linear program is needed (scipy's HiGHS solver
+    # aborted the whole process here on real Aklant runs, scipy 1.17.1).
+    hsi = HalfspaceIntersection(np.hstack([nrm, -b[:, None]]), np.zeros(3))
     on = {}
     for vi, planes in enumerate(hsi.dual_facets):
         for j in planes:

@@ -167,6 +167,12 @@ def main(argv=None):
                 reports.append(lowres.report_lines(last_snap, units, hidden=hide_lowres))
         except Exception as exc:
             print("  [run_all] low-res BH check failed (nothing hidden): %s" % exc)
+    # The details log holds the rate before the free-fall cap of
+    # BH_NO_EDDINGTON_LIMIT builds: rebuild the real one from the mass growth.
+    grown = _try_value(bh_population.mdot_from_growth, logs["details"], logs["mergers"], units, params, summary)
+    if grown is not None:
+        logs["details"]["mdot_grown"] = grown
+        print("  BH accretion rates in figs 08, 17, 27: from the growth of BH_Mass (free-fall cap not in the log)")
     logs_shown = dict(logs)
     if hidden_ids:
         logs_shown["details"] = bh_logs.drop_bhs(logs["details"], hidden_ids)

@@ -71,6 +71,9 @@ RC = {
     "image.cmap": "magma",
     "figure.facecolor": "white",
     "axes.grid": False,
+    # draw long lines in pieces: a line with millions of points (a full-run log)
+    # otherwise stops Agg with "Exceeded cell block limit"
+    "agg.path.chunksize": 10000,
 }
 
 
